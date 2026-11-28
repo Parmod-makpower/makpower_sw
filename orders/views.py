@@ -221,7 +221,7 @@ class SSOrderCreateView(APIView):
             crm_number = crm_numbers.get(crm_user.id)
             if crm_number:
                 template_name = "app_new_order"
-                template_language = "EN"
+                template_language = "en"
 
                 for each_order in [tempered_order, normal_order]:
                     if each_order:
