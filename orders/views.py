@@ -75,55 +75,6 @@ from products.utils import (
 )
 
 
-# from rest_framework.views import APIView
-# from rest_framework.decorators import api_view, permission_classes
-# from rest_framework.response import Response
-# from rest_framework.generics import RetrieveAPIView, ListAPIView
-# from rest_framework import status
-# from rest_framework.permissions import IsAuthenticated
-
-# from django.db import transaction
-# from django.db.models import Q
-# from django.contrib.auth import get_user_model
-# from django.shortcuts import get_object_or_404
-# from django.http import HttpResponse
-# from django.conf import settings
-# from django.utils import timezone
-
-
-# from openpyxl import Workbook
-# import openpyxl
-# import logging
-
-# from rest_framework.parsers import MultiPartParser
-
-# from .models import (
-#     SSOrder,
-#     SSOrderItem,
-#     CRMVerifiedOrderItem,
-#     CRMVerifiedOrder,
-#     Product,
-# )
-
-# from orders.models import PendingOrderItemSnapshot
-
-# from .serializers import (
-#     SSOrderSerializer,
-#     SS_to_CRM_Orders,
-#     CRMVerifiedOrderSerializer,
-#     VerifiedOrderHistorysSerializer,
-#     VerifiedOrderDetailsSerializer,
-#     CombinedOrderTrackSerializer,
-#     SSOrderSerializerTrack,
-#     HROrderListSerializer,
-# )
-
-# from .utils import send_whatsapp_template
-
-# from products.utils import (
-#     recalculate_virtual_stock,
-#     write_to_sheet,
-# )
 
 logger = logging.getLogger(__name__)
 User = get_user_model()
@@ -834,21 +785,6 @@ def list_orders_by_role(request):
     return Response(serializer.data)
 
 
-# from django.db.models import Prefetch
-
-# from rest_framework.permissions import IsAuthenticated
-# from rest_framework.response import Response
-# from rest_framework.views import APIView
-
-# from .models import (
-#     SSOrder,
-#     SSOrderItem,
-#     CRMVerifiedOrder,
-#     CRMVerifiedOrderItem,
-# )
-
-# from .serializers import CombinedOrderTrackSerializer
-
 
 class CombinedOrderTrackView(APIView):
     permission_classes = [IsAuthenticated]
@@ -1304,41 +1240,6 @@ def hr_update_order_notes(request, pk):
     )
 
 
-
-# 25 september               ???????????????????????????????????????????????????????????????
-
-
-
-# ============================================================
-# DISPATCH VIEWS
-# NEW DISPATCH SYSTEM
-#
-# Designed for:
-# - 20K - 30K+ Excel rows
-# - Chunked DB processing
-# - Bulk create
-# - Bulk update
-# - Duplicate CRM Item IDs
-# - Latest Excel value wins
-# - Concurrency safe
-# - Existing DispatchOrder system untouched
-# ============================================================
-
-
-
-# from django.db import transaction
-# from django.utils import timezone
-
-# from rest_framework.views import APIView
-# from rest_framework.response import Response
-# from rest_framework import status
-
-# from openpyxl import load_workbook
-
-# from .models import (
-#     CRMVerifiedOrderItem,
-#     DispatchRecord,
-# )
 
 
 DISPATCH_BATCH_SIZE = 2000
@@ -2249,26 +2150,6 @@ class DispatchExcelUploadView(APIView):
 
 
 
-# from django.db import transaction
-# from django.utils import timezone
-
-# from rest_framework.views import APIView
-# from rest_framework.response import Response
-# from rest_framework import status
-# from rest_framework.permissions import IsAuthenticated
-# from rest_framework.pagination import PageNumberPagination
-
-# from openpyxl import load_workbook
-
-# from .models import (
-#     CRMVerifiedOrderItem,
-#     DispatchRecord,
-# )
-
-# from .serializers import (
-#     DispatchRecordSerializer,
-# )
-
 # =========================================================
 # DISPATCH DASHBOARD PAGINATION
 # =========================================================
@@ -2539,56 +2420,6 @@ class DispatchRecordDeleteAllView(APIView):
 
 
 
-
-
-
-
-
-
-
-
-# from collections import defaultdict
-# from datetime import datetime, time, timedelta
-
-# from django.contrib.auth import get_user_model
-# from django.core.exceptions import FieldDoesNotExist
-# from django.db.models import (
-#     Case,
-#     CharField,
-#     Count,
-#     Exists,
-#     F,
-#     IntegerField,
-#     OuterRef,
-#     Q,
-#     Subquery,
-#     Sum,
-#     Value,
-#     When,
-# )
-# from django.db.models.functions import Coalesce
-# from django.shortcuts import get_object_or_404
-# from django.utils import timezone
-
-# from rest_framework import status
-# from rest_framework.exceptions import PermissionDenied
-# from rest_framework.pagination import PageNumberPagination
-# from rest_framework.permissions import IsAuthenticated
-# from rest_framework.response import Response
-# from rest_framework.views import APIView
-
-# from .models import (
-#     SSOrder,
-#     SSOrderItem,
-#     CRMVerifiedOrder,
-#     CRMVerifiedOrderItem,
-#     DispatchRecord,
-# )
-
-# from .order_records_serializers import (
-#     OrderRecordListSerializer,
-#     OrderRecordDetailSerializer,
-# )
 
 
 User = get_user_model()
