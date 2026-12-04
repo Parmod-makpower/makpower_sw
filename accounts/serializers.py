@@ -271,7 +271,7 @@ class SSUserSerializer(serializers.ModelSerializer):
 
         # CRM must not be able to create privileged users
         if request_user.role == "CRM":
-            allowed_roles = ["SS", "DS", "ASM","EMP"]
+            allowed_roles = ["SS", "DS", "DLR", "ASM","EMP"]
 
             if role not in allowed_roles:
                 raise serializers.ValidationError({
@@ -432,7 +432,7 @@ class SSUserSerializer(serializers.ModelSerializer):
         if request_user.role == "CRM":
 
             if new_role is not None:
-                allowed_roles = ["SS", "DS", "ASM","EMP"]
+                allowed_roles = ["SS", "DS","DLR", "ASM","EMP"]
 
                 if new_role not in allowed_roles:
                     raise serializers.ValidationError({

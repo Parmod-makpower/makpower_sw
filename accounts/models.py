@@ -12,6 +12,7 @@ USER_ROLES = (
     ('ASM', 'ASM'),
     ('SS', 'Super Stockist'),
     ('DS', 'Distributor'),
+    ('DLR', 'Dealer'),
     ('HR', 'HR'),
     ('EMP', 'Office Employee'),
 )
@@ -23,7 +24,7 @@ STOCK_LOCATIONS = (
 
 
 def generate_user_id(role, last_id):
-    prefix = {'ADMIN': 'AD', 'CRM': 'CRM', 'ASM': 'ASM', 'SS': 'SS', 'DS': 'DS', 'HR': 'HR', 'EMP': 'EMP'}
+    prefix = {'ADMIN': 'AD', 'CRM': 'CRM', 'ASM': 'ASM', 'SS': 'SS', 'DS': 'DS','DLR': 'DLR', 'HR': 'HR', 'EMP': 'EMP'}
     return f"{prefix[role]}{str(last_id + 1).zfill(4)}"
 
 # -------------------------------
@@ -38,7 +39,7 @@ class CustomUserManager(BaseUserManager):
             raise ValueError('Role is required')
 
         # Get max existing number for the role
-        prefix = {'ADMIN': 'AD', 'CRM': 'CRM', 'ASM': 'ASM', 'SS': 'SS', 'DS': 'DS', 'HR': 'HR','EMP': 'EMP'}
+        prefix = {'ADMIN': 'AD', 'CRM': 'CRM', 'ASM': 'ASM', 'SS': 'SS', 'DS': 'DS','DLR': 'DLR', 'HR': 'HR','EMP': 'EMP'}
         last_user = self.model.objects.filter(role=role).order_by('-id').first()
         if last_user:
             try:

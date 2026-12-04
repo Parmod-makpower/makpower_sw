@@ -1,5 +1,4 @@
 from rest_framework import serializers
-# from .models import  Product, SaleName, Scheme, SchemeCondition, SchemeReward
 
 from .models import (
     Product,
