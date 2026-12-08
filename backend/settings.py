@@ -152,6 +152,8 @@ CORS_ALLOWED_ORIGINS = [
         "https://frontend-599c.onrender.com"
 ]
 
+CORS_ALLOW_CREDENTIALS = True
+
 
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': (
