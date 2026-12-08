@@ -36,6 +36,7 @@ INSTALLED_APPS = [
     'accounts',
     'asm',
     'enterprise',
+    'documents',
     'products',
     'distributer',
     'orders',   
