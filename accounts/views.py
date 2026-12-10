@@ -98,7 +98,7 @@ class SSUserViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         user = self.request.user
 
-        if user.role == "ADMIN":
+        if user.role in ["ADMIN", "AC"]:
             return CustomUser.objects.all()
 
         return CustomUser.objects.filter(crm=user)
