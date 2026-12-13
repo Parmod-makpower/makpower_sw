@@ -293,9 +293,56 @@ class ProductSerializer(serializers.ModelSerializer):
     def get_sale_names(self, obj):
         return [s.sale_name for s in obj.sale_names.all()]
     
+# class ProductWithSaleNameSerializer(serializers.ModelSerializer):
+#     sale_names = serializers.SerializerMethodField()
+#     price = serializers.SerializerMethodField()   # ⭐ override price field
+
+#     class Meta:
+#         model = Product
+#         fields = [
+#             'product_id',
+#             'product_name',
+#             'sub_category',
+#             'cartoon_size',
+#             'guarantee',
+#             'product_type',
+#             'mah',
+#             'price',        # ⭐ this will now come from get_price()
+#             'ds_price',
+#             'dlr_price',
+#             'moq',
+#             'rack_no',
+#             'quantity_type',
+#             'live_stock',
+#             'mumbai_stock',
+#             'sale_names',
+#             'image',
+#             'image2',
+#             'is_active',
+#             'show_to_ss',
+#             'show_to_ds',
+#             'show_to_dlr',
+#         ]
+
+#     def get_price(self, obj):
+#         request = self.context.get("request")
+#         user = getattr(request, "user", None)
+
+#         # ⭐ If login user is DS, return ds_price instead of normal price
+#         if user and hasattr(user, "role") and user.role == "DS":
+#             return obj.ds_price
+
+#         # ⭐ For SS or public user: normal price
+#         return obj.price
+
+#     def get_sale_names(self, obj):
+#         return [s.sale_name for s in obj.sale_names.all()]
+
+
+
 class ProductWithSaleNameSerializer(serializers.ModelSerializer):
     sale_names = serializers.SerializerMethodField()
-    price = serializers.SerializerMethodField()   # ⭐ override price field
+    price = serializers.SerializerMethodField()
 
     class Meta:
         model = Product
@@ -307,9 +354,7 @@ class ProductWithSaleNameSerializer(serializers.ModelSerializer):
             'guarantee',
             'product_type',
             'mah',
-            'price',        # ⭐ this will now come from get_price()
-            'ds_price',
-            'dlr_price',
+            'price',
             'moq',
             'rack_no',
             'quantity_type',
@@ -327,16 +372,45 @@ class ProductWithSaleNameSerializer(serializers.ModelSerializer):
     def get_price(self, obj):
         request = self.context.get("request")
         user = getattr(request, "user", None)
+        role = getattr(user, "role", None)
 
-        # ⭐ If login user is DS, return ds_price instead of normal price
-        if user and hasattr(user, "role") and user.role == "DS":
+        if role == "SS":
+            return obj.price
+
+        elif role == "DS":
             return obj.ds_price
 
-        # ⭐ For SS or public user: normal price
-        return obj.price
+        elif role == "DLR":
+            return obj.dlr_price
 
+        elif role in ["ADMIN", "AC", "CRM"]:
+            return obj.price
+
+        return None
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        role = getattr(user, "role", None)
+
+        if role in ["ADMIN", "AC", "CRM"]:
+            data["price"] = instance.price
+            data["ds_price"] = instance.ds_price
+            data["dlr_price"] = instance.dlr_price
+
+        else:
+            data.pop("ds_price", None)
+            data.pop("dlr_price", None)
+
+        if role not in ["SS", "DS", "DLR", "ADMIN", "AC", "CRM"]:
+            data.pop("price", None)
+
+        return data
     def get_sale_names(self, obj):
         return [s.sale_name for s in obj.sale_names.all()]
+
 
 
 class SaleNameSerializer(serializers.ModelSerializer):

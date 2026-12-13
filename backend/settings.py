@@ -35,7 +35,7 @@ INSTALLED_APPS = [
     'corsheaders',
     'accounts',
     'asm',
-    'enterprise',
+    'fg_ims',
     'documents',
     'products',
     'distributer',
