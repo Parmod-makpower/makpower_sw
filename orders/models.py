@@ -46,7 +46,8 @@ class CRMVerifiedOrder(models.Model):
         choices=[('APPROVED', 'Approved'), ('REJECTED', 'Rejected'), ('HOLD', 'Hold')],
         db_index=True,
         )
-   
+
+    remarks = models.TextField(blank=True, default='')
     punched = models.BooleanField(default=False, db_index=True)
     dispatch_location = models.CharField(max_length=50, default="Delhi", db_index=True)  # 🆕 Added
 
@@ -67,6 +68,7 @@ class CRMVerifiedOrderItem(models.Model):
     product = models.ForeignKey(Product, on_delete=models.CASCADE, db_index=True)
     quantity = models.PositiveIntegerField()
     ss_virtual_stock = models.PositiveIntegerField(default=0)
+    balance = models.IntegerField(default=0, blank=True,)
     is_rejected = models.BooleanField(default=False, db_index=True)
 
     def __str__(self):
