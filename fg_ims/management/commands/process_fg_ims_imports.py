@@ -13,21 +13,23 @@ class Command(BaseCommand):
     def add_arguments(self, parser):
         parser.add_argument('--once', action='store_true', help='Process one queued job and exit.')
         parser.add_argument('--poll-seconds', type=float, default=5.0)
+        parser.add_argument('--job-id', type=int, help='Process only this import job.')
 
     def handle(self, *args, **options):
         once = options['once']
         poll_seconds = max(1.0, options['poll_seconds'])
+        requested_job_id = options.get('job_id')
         self.stdout.write(self.style.SUCCESS('FG IMS legacy import worker started.'))
 
         while True:
             job_id = None
             with transaction.atomic():
-                job = (
-                    LegacyDispatchImportJob.objects.select_for_update(skip_locked=True)
-                    .filter(status=LegacyDispatchImportJob.Status.QUEUED)
-                    .order_by('created_at', 'id')
-                    .first()
+                jobs = LegacyDispatchImportJob.objects.select_for_update(skip_locked=True).filter(
+                    status=LegacyDispatchImportJob.Status.QUEUED
                 )
+                if requested_job_id:
+                    jobs = jobs.filter(pk=requested_job_id)
+                job = jobs.order_by('created_at', 'id').first()
                 if job:
                     job.status = LegacyDispatchImportJob.Status.PROCESSING
                     job.started_at = timezone.now()
@@ -44,7 +46,7 @@ class Command(BaseCommand):
             job = LegacyDispatchImportJob.objects.get(pk=job_id)
             self.stdout.write(f'Processing FG IMS import job #{job_id}')
             try:
-                job.file.open('rb')
+                import_file = job.file.storage.open(job.file.name, 'rb')
                 def save_progress(stats, errors):
                     LegacyDispatchImportJob.objects.filter(pk=job_id).update(
                         rows_read=stats['rows_read'],
@@ -57,7 +59,7 @@ class Command(BaseCommand):
                     )
 
                 result = import_legacy_dispatch_workbook(
-                    job.file, job.created_by, progress_callback=save_progress
+                    import_file, job.created_by, progress_callback=save_progress
                 )
                 job.refresh_from_db()
                 job.rows_read = result['rows_read']
@@ -83,9 +85,9 @@ class Command(BaseCommand):
                 self.stderr.write(self.style.ERROR(f'FG IMS import job #{job_id} failed: {exc}'))
             finally:
                 try:
-                    job.file.close()
+                    import_file.close()
                 except Exception:
                     pass
 
-            if once:
+            if once or requested_job_id:
                 return

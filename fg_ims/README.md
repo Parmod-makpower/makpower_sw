@@ -1,41 +1,30 @@
 # FG IMS update notes
 
-This folder contains the FG IMS-only backend changes. No `orders`, `accounts`, `products`, or other app files are changed.
+This folder contains FG IMS-only backend changes. No `orders`, `accounts`, `products`, or other app files are changed.
 
-## Deployment order
+## Legacy dispatch import workflow
 
-1. Back up the production database before deploying any migration.
-2. Deploy the updated `fg_ims` folder.
-3. In the backend shell, inspect the current migration state:
-   `python manage.py showmigrations fg_ims`
-4. If the existing `fg_ims.0001_initial` is applied and the existing FG IMS tables are present, run:
-   `python manage.py migrate fg_ims`
-5. Configure a Render **Background Worker** using the same repository, Python environment, environment variables, and working directory as the web service. Start command:
-   `python manage.py process_fg_ims_imports`
-   The Excel upload endpoint queues a job; the background worker processes it so a large import does not occupy a Gunicorn web worker.
-6. After the historical Excel upload has completed, run once:
-   `python manage.py backfill_fg_ims_dispatch_inbox --batch-size 2000`
-   This creates the lightweight dispatch search queue for old approved/punched CRM orders, while accounting for the FG IMS dispatch rows already imported. It is safe to rerun.
+1. Open Dispatch Register / Dispatch History and download the Excel template.
+2. Upload `.xlsx` or `.xlsm`. The API verifies that the uploaded file exists in the configured Django storage before creating a queued job.
+3. Click **Start Import**. The API launches a detached one-shot `process_fg_ims_imports --once --job-id <id>` process. The frontend polls the job status and shows rows scanned, created, updated, skipped, and errors. You do not need to open a terminal and start the command for every upload.
+4. The worker opens the file through Django's configured storage backend, not by assuming a direct filesystem path.
+
+For a long-running production setup, a dedicated worker process can still be run with `python manage.py process_fg_ims_imports`. The web service and worker must share the same media storage. If using separate Render services, configure shared persistent/object storage (or a shared persistent disk); separate local filesystems do not share uploaded media. A persistent storage backend is also recommended so uploads survive deploys/restarts.
 
 ## Historical dispatch Excel format
 
-The importer accepts `.xlsx` / `.xlsm`, with or without a header row. Columns:
+Accepted columns: Date, Item Code, Quantity, Order Item Reference, Party. Negative Google Sheet OUT quantities are converted to positive dispatch quantities. The order reference resolves CRM order ID, CRM item ID, CRM prefix and source timestamp. The CRM item must belong to that order and match the product. Party text is informational; canonical party details come from the CRM order.
 
-1. Date
-2. Item Code (must match the CRM item's product name or product ID)
-3. Quantity (negative Google Sheet OUT quantities are converted to positive dispatch quantities)
-4. Order Item Reference, e.g. `AM-AP11234@am-ap199316@46372.8035777431`
-5. Party (informational; canonical party is taken from the CRM order)
+The import is streamed in batches of 3,000 rows, with a 250,000-row and 50 MB workbook limit. The idempotency key uses CRM order ID + CRM item ID + source timestamp. Re-uploading the same data does not create duplicate dispatch items. Historical rows are not appended back to Google Sheets.
 
-The order reference resolves the CRM order ID, CRM item ID, CRM prefix, and Excel timestamp. The CRM item must belong to that CRM order and product. Invalid rows are skipped and included in the job's error report.
+## Dispatch search and quantity entry
 
-The idempotency key is based on CRM order ID + CRM item ID + source timestamp. Re-uploading the same file does not create duplicate dispatch items. If quantity changes for the same key, only that dispatch item quantity is updated. Historical rows are stored in FG IMS tables and are **not appended back to Google Sheets**, because the uploaded workbook is exported from the existing sheet; appending them again would duplicate sheet entries.
+Dispatch order search is debounced (320 ms), only queries after at least two characters, ignores stale responses, and caches exact searches in memory for the current page session. Quantity fields are text-based numeric inputs so browser number spinners do not change values with arrow keys; Arrow Up/Down moves focus between quantity rows, and Tab continues to work normally.
 
-The import is processed in batches of 3,000 rows. A maximum of 250,000 rows and 50 MB per workbook is accepted. Split larger workbooks into multiple files.
+## Safety
 
-## Important
-
-- New FG IMS dispatches continue to sync to the Main FG Google Sheet using the existing integration.
-- Historical imports do not invoke the old `orders` app dispatch model.
-- Keep the `orders` app and its existing dispatch model untouched for this deployment.
-- Run Django checks and FG IMS tests in the same environment used by the deployed backend.
+- Historical imports write only to FG IMS dispatch tables and FG IMS dispatch inbox snapshots.
+- They do not invoke the old `orders` app dispatch model.
+- They are not synced back to Google Sheets.
+- Keep the `orders` app and existing CRM records untouched.
+- Run `python manage.py check` and FG IMS tests in the full project environment before deployment.

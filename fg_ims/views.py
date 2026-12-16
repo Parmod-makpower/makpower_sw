@@ -1,4 +1,7 @@
 from datetime import timedelta, date as date_type, datetime, time as time_type
+import os
+import subprocess
+import sys
 from django.conf import settings
 from django.db import transaction
 from django.http import HttpResponse
@@ -148,10 +151,50 @@ class LegacyDispatchImportView(APIView):
         job = LegacyDispatchImportJob.objects.create(
             file=upload, created_by=request.user
         )
+        # Do not queue a job unless the storage backend confirms the upload exists.
+        if not job.file or not job.file.storage.exists(job.file.name):
+            job.delete()
+            return Response({
+                "detail": "Excel upload was received but could not be verified in media storage. Check MEDIA_ROOT / storage configuration and try again."
+            }, status=500)
         return Response({
             "id": job.pk, "status": job.status,
-            "detail": "File uploaded. Import is queued for background processing.",
+            "file_name": os.path.basename(job.file.name),
+            "detail": "Excel saved successfully. Click Start Import to process it.",
         }, status=202)
+
+
+class LegacyDispatchImportStartView(APIView):
+    permission_classes = [CanDispatch]
+
+    def post(self, request, pk):
+        job = get_object_or_404(LegacyDispatchImportJob, pk=pk)
+        if not is_admin(request.user) and job.created_by_id != request.user.id:
+            return Response({"detail": "You cannot start this import job."}, status=403)
+        if job.status == LegacyDispatchImportJob.Status.PROCESSING:
+            return Response({"id": job.pk, "status": job.status, "detail": "Import is already processing."}, status=200)
+        if job.status != LegacyDispatchImportJob.Status.QUEUED:
+            return Response({"detail": f"Only queued jobs can be started. Current status: {job.status}. Upload the Excel again for a fresh job."}, status=409)
+        if not job.file or not job.file.storage.exists(job.file.name):
+            return Response({"detail": "The uploaded Excel file is missing from media storage. Please upload it again."}, status=409)
+
+        command = [sys.executable, "manage.py", "process_fg_ims_imports", "--once", "--job-id", str(job.pk)]
+        popen_kwargs = {
+            "cwd": str(settings.BASE_DIR),
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "close_fds": True,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        else:
+            popen_kwargs["start_new_session"] = True
+        try:
+            subprocess.Popen(command, **popen_kwargs)
+        except Exception as exc:
+            return Response({"detail": f"Could not start the import worker: {exc}"}, status=500)
+        return Response({"id": job.pk, "status": job.status, "detail": "Import worker started."}, status=202)
 
 
 class LegacyDispatchImportStatusView(APIView):
