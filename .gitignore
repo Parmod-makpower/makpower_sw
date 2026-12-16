@@ -1,2 +1,20 @@
+
+# Credentials
 /credentials.json
 .env
+
+# Local Django database
+db.sqlite3
+db.sqlite3-journal
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Virtual environment
+.venv/
+venv/
+
+# Local environment files
+.env.*
+!.env.example
