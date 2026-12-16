@@ -35,6 +35,8 @@ class IMSDispatch(models.Model):
     location = models.CharField(max_length=10, choices=Location.choices, db_index=True)
     order = models.ForeignKey('orders.CRMVerifiedOrder', on_delete=models.PROTECT, related_name='fg_ims_dispatches')
     party_name = models.CharField(max_length=180, blank=True, default='')
+    # Groups imported legacy rows by CRM order and dispatch date.
+    legacy_group_key = models.CharField(max_length=64, unique=True, null=True, blank=True)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='fg_ims_dispatches_created')
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
     sheet_synced_at = models.DateTimeField(null=True, blank=True)
@@ -56,6 +58,9 @@ class IMSDispatchItem(models.Model):
     product = models.ForeignKey('products.Product', on_delete=models.PROTECT, related_name='fg_ims_dispatch_items')
     quantity = models.PositiveBigIntegerField()
     sampling = models.BooleanField(default=False, db_index=True)
+    # Idempotency key for historical rows imported from the legacy Google Sheet.
+    legacy_key = models.CharField(max_length=64, unique=True, null=True, blank=True)
+    source_timestamp = models.DateTimeField(null=True, blank=True)
     class Meta:
         db_table = 'fg_ims_dispatch_item'
         indexes = [models.Index(fields=['crm_order_item', 'id'], name='fgims_disp_item_idx')]
@@ -102,3 +107,30 @@ class IMSInOutEntry(models.Model):
         ordering = ['-transaction_date', '-id']
         indexes = [models.Index(fields=['direction', 'transaction_date'], name='fgims_inout_dir_date')]
     def __str__(self): return f"{self.direction} {self.product} x {self.quantity}"
+
+
+class LegacyDispatchImportJob(models.Model):
+    class Status(models.TextChoices):
+        QUEUED = 'QUEUED', 'Queued'
+        PROCESSING = 'PROCESSING', 'Processing'
+        COMPLETED = 'COMPLETED', 'Completed'
+        FAILED = 'FAILED', 'Failed'
+
+    file = models.FileField(upload_to='fg_ims/legacy_dispatch_imports/')
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.QUEUED, db_index=True)
+    rows_read = models.PositiveIntegerField(default=0)
+    valid_rows = models.PositiveIntegerField(default=0)
+    created_count = models.PositiveIntegerField(default=0)
+    updated_count = models.PositiveIntegerField(default=0)
+    unchanged_count = models.PositiveIntegerField(default=0)
+    skipped_count = models.PositiveIntegerField(default=0)
+    error_report = models.JSONField(default=list, blank=True)
+    error_message = models.TextField(blank=True, default='')
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='fg_ims_legacy_import_jobs')
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'fg_ims_legacy_dispatch_import_job'
+        ordering = ['-created_at', '-id']

@@ -7,7 +7,7 @@ class DispatchItemReadSerializer(serializers.ModelSerializer):
     order_quantity = serializers.IntegerField(source='crm_order_item.quantity', read_only=True)
     class Meta:
         model = IMSDispatchItem
-        fields = ('id','crm_order_item','product','product_name','order_quantity','quantity','sampling')
+        fields = ('id','crm_order_item','product','product_name','order_quantity','quantity','sampling','source_timestamp')
 
 class DispatchReadSerializer(serializers.ModelSerializer):
     items = DispatchItemReadSerializer(many=True, read_only=True)

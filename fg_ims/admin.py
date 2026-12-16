@@ -1,6 +1,6 @@
 from django.contrib import admin
 from .models import (DispatchInboxOrder, DispatchInboxItem, IMSDispatch,
-                     IMSDispatchItem, IMSSamplingProduct, ReceivedFromOption, IMSInOutEntry)
+                     IMSDispatchItem, IMSSamplingProduct, ReceivedFromOption, IMSInOutEntry, LegacyDispatchImportJob)
 
 class DispatchInboxItemInline(admin.TabularInline):
     model = DispatchInboxItem
@@ -50,3 +50,10 @@ class IMSInOutEntryAdmin(admin.ModelAdmin):
     list_filter=('direction','transaction_date')
     search_fields=('product__product_name','received_from__name')
     readonly_fields=('sheet_synced_at','sheet_sync_error','created_at')
+
+
+@admin.register(LegacyDispatchImportJob)
+class LegacyDispatchImportJobAdmin(admin.ModelAdmin):
+    list_display = ('id', 'status', 'rows_read', 'created_count', 'updated_count', 'skipped_count', 'created_by', 'created_at')
+    list_filter = ('status', 'created_at')
+    readonly_fields = ('status', 'rows_read', 'valid_rows', 'created_count', 'updated_count', 'unchanged_count', 'skipped_count', 'error_report', 'error_message', 'created_at', 'started_at', 'finished_at')

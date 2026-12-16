@@ -1,10 +1,13 @@
 from django.urls import path
-from .views import (PendingOrdersView, DispatchCreateView, DispatchListView, DispatchSheetRetryView, CRMOrderReportView,
+from .views import (PendingOrdersView, DispatchCreateView, DispatchListView, DispatchSheetRetryView, CRMOrderReportView, LegacyDispatchTemplateView, LegacyDispatchImportView, LegacyDispatchImportStatusView,
                     ReceivedFromView, InOutView, InOutProductsView, SamplingProductListCreateView,
                     sampling_report, NotInStockView, ims_sales_overview, ims_product_analytics,
                     ims_party_analytics, ims_owner_dashboard, ims_dispatch_trend,
                     ims_crm_analytics)
 urlpatterns = [
+    path('dispatches/legacy-template/', LegacyDispatchTemplateView.as_view(), name='fgims-legacy-dispatch-template'),
+    path('dispatches/legacy-import/', LegacyDispatchImportView.as_view(), name='fgims-legacy-dispatch-import'),
+    path('dispatches/legacy-import/<int:pk>/', LegacyDispatchImportStatusView.as_view(), name='fgims-legacy-dispatch-import-status'),
     path('orders/pending-dispatch/', PendingOrdersView.as_view(), name='fgims-pending-orders'),
     path('dispatches/', DispatchListView.as_view(), name='fgims-dispatch-list'),
     path('dispatches/create/', DispatchCreateView.as_view(), name='fgims-dispatch-create'),

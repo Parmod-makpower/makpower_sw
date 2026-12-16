@@ -361,6 +361,8 @@ class ProductWithSaleNameSerializer(serializers.ModelSerializer):
             'live_stock',
             'mumbai_stock',
             'sale_names',
+            'new_launch',
+            'top_selling',
             'image',
             'image2',
             'is_active',

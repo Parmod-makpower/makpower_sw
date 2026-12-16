@@ -201,6 +201,9 @@ class Product(models.Model):
     show_to_ds = models.BooleanField(default=True, db_index=True)
     show_to_dlr = models.BooleanField(default=True, db_index=True)
 
+    new_launch = models.PositiveSmallIntegerField(null=True, blank=True, default=None)
+    top_selling = models.PositiveSmallIntegerField(null=True, blank=True, default=None )
+
     def __str__(self):
         return f"{self.product_id} - {self.product_name}"
 

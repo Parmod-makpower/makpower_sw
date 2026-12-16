@@ -1,8 +1,11 @@
 from datetime import timedelta, date as date_type, datetime, time as time_type
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Sum, Count, Q, F, ExpressionWrapper, IntegerField, OuterRef, Subquery
-from django.db.models.functions import Coalesce, TruncDate, Greatest
+from django.http import HttpResponse
+from io import BytesIO
+from openpyxl import Workbook
+from django.db.models import Sum, Count, Q, F, ExpressionWrapper, IntegerField, OuterRef, Subquery, CharField, Value
+from django.db.models.functions import Coalesce, TruncDate, Greatest, Cast
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.utils.dateparse import parse_date
@@ -16,11 +19,12 @@ from orders.models import CRMVerifiedOrder, CRMVerifiedOrderItem, SSOrder
 from products.models import Product
 from products.utils import write_to_sheet
 from .models import (DispatchInboxOrder, DispatchInboxItem, IMSDispatch, IMSDispatchItem,
-                     IMSSamplingProduct, ReceivedFromOption, IMSInOutEntry)
+                     IMSSamplingProduct, ReceivedFromOption, IMSInOutEntry, LegacyDispatchImportJob)
 from .serializers import (DispatchReadSerializer, SamplingProductSerializer,
                           ReceivedFromSerializer, InOutSerializer)
 from .permissions import IsFGIMSUser, CanDispatch, CanViewSamplingReport, is_admin
 from .utils import crm_code, order_number
+from .legacy_import import import_legacy_dispatch_workbook
 
 
 def _party(order):
@@ -107,6 +111,67 @@ class FGIMSPagination(PageNumberPagination):
     max_page_size = 100
 
 
+class LegacyDispatchTemplateView(APIView):
+    permission_classes = [CanDispatch]
+
+    def get(self, request):
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "Legacy Dispatch"
+        sheet.append(["Date", "Item Code", "Quantity", "Order Item Reference", "Party"])
+        sheet.append(["2026-12-16", "DC08", -240, "AM-AP11234@am-ap199316@46372.8035777431", "MOBILE NETWORK RANCHI"])
+        sheet.freeze_panes = "A2"
+        sheet.auto_filter.ref = "A1:E1"
+        for column, width in {"A": 15, "B": 18, "C": 14, "D": 58, "E": 32}.items():
+            sheet.column_dimensions[column].width = width
+        output = BytesIO()
+        workbook.save(output)
+        response = HttpResponse(
+            output.getvalue(),
+            content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+        response["Content-Disposition"] = 'attachment; filename="fg-ims-legacy-dispatch-template.xlsx"'
+        return response
+
+
+class LegacyDispatchImportView(APIView):
+    permission_classes = [CanDispatch]
+
+    def post(self, request):
+        upload = request.FILES.get("file")
+        if not upload:
+            return Response({"detail": "Please select an Excel file."}, status=400)
+        if not upload.name.lower().endswith((".xlsx", ".xlsm")):
+            return Response({"detail": "Only .xlsx or .xlsm Excel files are supported."}, status=400)
+        if upload.size > 50 * 1024 * 1024:
+            return Response({"detail": "File size must be 50 MB or less."}, status=400)
+        job = LegacyDispatchImportJob.objects.create(
+            file=upload, created_by=request.user
+        )
+        return Response({
+            "id": job.pk, "status": job.status,
+            "detail": "File uploaded. Import is queued for background processing.",
+        }, status=202)
+
+
+class LegacyDispatchImportStatusView(APIView):
+    permission_classes = [CanDispatch]
+
+    def get(self, request, pk):
+        job = get_object_or_404(LegacyDispatchImportJob, pk=pk)
+        if not is_admin(request.user) and job.created_by_id != request.user.id:
+            return Response({"detail": "You cannot view this import job."}, status=403)
+        return Response({
+            "id": job.pk, "status": job.status,
+            "rows_read": job.rows_read, "valid_rows": job.valid_rows,
+            "created": job.created_count, "updated": job.updated_count,
+            "unchanged": job.unchanged_count, "skipped": job.skipped_count,
+            "errors": job.error_report, "error_message": job.error_message,
+            "created_at": job.created_at, "started_at": job.started_at,
+            "finished_at": job.finished_at,
+        })
+
+
 class PendingOrdersView(APIView):
     permission_classes = [CanDispatch]
 
@@ -114,8 +179,9 @@ class PendingOrdersView(APIView):
         qs = DispatchInboxOrder.objects.select_related(
             'crm_order__original_order__ss_user', 'crm_order__crm_user'
         ).prefetch_related('items__crm_order_item__product').filter(
-            crm_order__status='APPROVED', crm_order__punched=True
-        ).order_by('-created_at', '-id')
+            crm_order__status='APPROVED', crm_order__punched=True,
+            items__isnull=False,
+        ).distinct().order_by('-created_at', '-id')
 
         search = (request.query_params.get("search") or "").strip()
         if search:
@@ -126,8 +192,9 @@ class PendingOrdersView(APIView):
                 | Q(crm_order__original_order__ss_user__name__icontains=search)
             )
             digits = ''.join(ch for ch in search if ch.isdigit())
-            if digits:
-                filters |= Q(crm_order_id=int(digits)) if len(digits) <= 12 else Q()
+            if digits and len(digits) <= 12:
+                qs = qs.annotate(_crm_order_id_text=Cast("crm_order_id", output_field=CharField()))
+                filters |= Q(crm_order_id=int(digits)) | Q(_crm_order_id_text__icontains=digits)
             qs = qs.filter(filters)
 
         try:
@@ -229,6 +296,19 @@ class DispatchCreateView(APIView):
                 return Response({"detail": "Invalid item in this order."}, status=400)
 
             clean = []
+            existing_totals = {
+                row["crm_order_item_id"]: int(row["total"] or 0)
+                for row in IMSDispatchItem.objects.filter(
+                    crm_order_item_id__in=ids
+                ).values("crm_order_item_id").annotate(total=Sum("quantity"))
+            }
+            sampling_product_ids = set(
+                IMSSamplingProduct.objects.filter(
+                    product_id__in=[obj.product_id for obj in items.values()],
+                    is_active=True,
+                ).values_list("product_id", flat=True)
+            )
+
             for line in lines:
                 try:
                     item_id = int(line.get("crm_order_item_id"))
@@ -238,10 +318,8 @@ class DispatchCreateView(APIView):
                 if quantity < 1 or str(quantity) != str(line.get("quantity")).strip():
                     return Response({"detail": "Dispatch quantity must be a positive whole number."}, status=400)
                 item = items[item_id]
-                already_sent = IMSDispatchItem.objects.filter(
-                    crm_order_item_id=item_id
-                ).aggregate(total=Coalesce(Sum("quantity"), 0))["total"]
-                remaining = max(int(item.quantity) - int(already_sent or 0), 0)
+                already_sent = existing_totals.get(item_id, 0)
+                remaining = max(int(item.quantity) - already_sent, 0)
                 if quantity > remaining:
                     return Response({
                         "detail": f"{item.product.product_name}: dispatch quantity {quantity} exceeds pending quantity {remaining}."
@@ -252,19 +330,49 @@ class DispatchCreateView(APIView):
                 dispatch_date=parse_date(request.data.get("dispatch_date") or "") or timezone.localdate(),
                 location=location, order=order, party_name=_party(order), created_by=request.user,
             )
-            for item, quantity in clean:
-                sampling = IMSSamplingProduct.objects.filter(
-                    product_id=item.product_id, is_active=True
-                ).exists()
-                IMSDispatchItem.objects.create(
+            IMSDispatchItem.objects.bulk_create([
+                IMSDispatchItem(
                     dispatch=dispatch, crm_order_item=item, product=item.product,
-                    quantity=quantity, sampling=sampling,
+                    quantity=quantity, sampling=item.product_id in sampling_product_ids,
                 )
-                sent_total = IMSDispatchItem.objects.filter(
-                    crm_order_item_id=item.pk
-                ).aggregate(total=Coalesce(Sum("quantity"), 0))["total"]
-                item.balance = max(int(item.quantity) - int(sent_total or 0), 0)
-                item.save(update_fields=["balance"])
+                for item, quantity in clean
+            ])
+
+            for item, quantity in clean:
+                item.balance = max(
+                    int(item.quantity) - existing_totals.get(item.pk, 0) - quantity,
+                    0,
+                )
+            CRMVerifiedOrderItem.objects.bulk_update(
+                [item for item, _ in clean], ["balance"], batch_size=100
+            )
+
+            # bulk_create bypasses model signals, so keep the pending inbox in sync explicitly.
+            fully_dispatched_ids = [
+                item.pk for item, quantity in clean
+                if existing_totals.get(item.pk, 0) + quantity >= int(item.quantity)
+            ]
+            still_pending = [
+                item for item, quantity in clean
+                if existing_totals.get(item.pk, 0) + quantity < int(item.quantity)
+            ]
+            if fully_dispatched_ids:
+                DispatchInboxItem.objects.filter(
+                    crm_order_item_id__in=fully_dispatched_ids
+                ).delete()
+            if still_pending:
+                inbox, _ = DispatchInboxOrder.objects.get_or_create(crm_order=order)
+                existing_snapshot_ids = set(
+                    DispatchInboxItem.objects.filter(
+                        crm_order_item_id__in=[item.pk for item in still_pending]
+                    ).values_list("crm_order_item_id", flat=True)
+                )
+                DispatchInboxItem.objects.bulk_create([
+                    DispatchInboxItem(
+                        inbox_order=inbox, crm_order_item=item, product=item.product
+                    )
+                    for item in still_pending if item.pk not in existing_snapshot_ids
+                ], ignore_conflicts=True)
 
         # Sheet write is intentionally after the DB transaction commits. The dispatch
         # remains saved if Google Sheets is unavailable, and the failure is visible/retryable.
@@ -395,65 +503,80 @@ class InOutView(APIView):
 
 
 class NotInStockView(APIView):
-    """Only outstanding items still present in the punched Dispatch Inbox."""
+    """Flat, paginated outstanding CRM item lines with indexed search filters."""
     permission_classes = [IsFGIMSUser]
 
     def get(self, request):
         today = timezone.localdate()
-        period = (request.query_params.get('period') or 'all').lower()
-        start = parse_date(request.query_params.get('from_date') or '')
-        end = parse_date(request.query_params.get('to_date') or '')
-        if period == 'yesterday':
+        period = (request.query_params.get("period") or "latest_day").lower()
+        start = parse_date(request.query_params.get("from_date") or "")
+        end = parse_date(request.query_params.get("to_date") or "")
+
+        if period in ("latest_day", "today"):
+            start = end = None
+        elif period == "yesterday":
             start = end = today - timedelta(days=1)
-        elif period in ('last_7_days', 'last_week'):
+        elif period in ("last_7_days", "last_week"):
             start, end = today - timedelta(days=6), today
-        elif period in ('last_30_days', 'last_month'):
+        elif period in ("last_30_days", "last_month"):
             start, end = today - timedelta(days=29), today
-        elif period in ('last_90_days', 'last_3_months'):
+        elif period in ("last_90_days", "last_3_months"):
             start, end = today - timedelta(days=89), today
-        elif period == 'all':
+        elif period == "custom":
+            pass
+        elif period == "all":
             start = end = None
 
-        dispatched_totals = IMSDispatchItem.objects.filter(
-            crm_order_item_id=OuterRef('crm_order_item_id')
-        ).order_by().values('crm_order_item_id').annotate(
-            total=Sum('quantity')
-        ).values('total')[:1]
+        dispatched_totals = (
+            IMSDispatchItem.objects.filter(
+                crm_order_item_id=OuterRef("crm_order_item_id")
+            ).order_by().values("crm_order_item_id")
+            .annotate(total=Sum("quantity")).values("total")[:1]
+        )
 
         qs = DispatchInboxItem.objects.select_related(
-            'inbox_order__crm_order__original_order__ss_user',
-            'inbox_order__crm_order__original_order__assigned_crm',
-            'inbox_order__crm_order__crm_user',
-            'crm_order_item__product',
-            'product',
+            "inbox_order__crm_order__original_order__ss_user",
+            "inbox_order__crm_order__crm_user",
+            "crm_order_item__product",
+            "product",
         ).filter(
-            inbox_order__crm_order__status='APPROVED',
+            inbox_order__crm_order__status="APPROVED",
             inbox_order__crm_order__punched=True,
             crm_order_item__is_rejected=False,
         ).annotate(
             dispatched_quantity=Coalesce(
                 Subquery(dispatched_totals, output_field=IntegerField()),
-                0,
-                output_field=IntegerField(),
+                Value(0), output_field=IntegerField(),
             )
         ).annotate(
             remaining_quantity=ExpressionWrapper(
-                F('crm_order_item__quantity') - F('dispatched_quantity'),
+                F("crm_order_item__quantity") - F("dispatched_quantity"),
                 output_field=IntegerField(),
             )
         ).filter(remaining_quantity__gt=0)
 
         user = request.user
         if not is_admin(user):
-            qs = qs.filter(inbox_order__crm_order__original_order__assigned_crm=user)
+            qs = qs.filter(
+                inbox_order__crm_order__original_order__assigned_crm=user
+            )
+
+        # "Latest Day" means the newest day that actually has outstanding rows.
+        if period in ("latest_day", "today"):
+            latest_verified = qs.order_by(
+                "-inbox_order__crm_order__verified_at"
+            ).values_list("inbox_order__crm_order__verified_at", flat=True).first()
+            latest_day = timezone.localtime(latest_verified).date() if latest_verified else today
+            start = end = latest_day
+
         if start:
             start_dt = timezone.make_aware(datetime.combine(start, time_type.min))
             qs = qs.filter(inbox_order__crm_order__verified_at__gte=start_dt)
         if end:
-            end_exclusive = timezone.make_aware(datetime.combine(end + timedelta(days=1), time_type.min))
-            qs = qs.filter(inbox_order__crm_order__verified_at__lt=end_exclusive)
+            end_dt = timezone.make_aware(datetime.combine(end + timedelta(days=1), time_type.min))
+            qs = qs.filter(inbox_order__crm_order__verified_at__lt=end_dt)
 
-        search = (request.query_params.get('search') or '').strip()
+        search = (request.query_params.get("search") or "").strip()
         if search:
             search_filter = (
                 Q(inbox_order__crm_order__original_order__order_id__icontains=search)
@@ -462,90 +585,87 @@ class NotInStockView(APIView):
                 | Q(inbox_order__crm_order__crm_user__name__icontains=search)
                 | Q(product__product_name__icontains=search)
             )
-            digits = ''.join(ch for ch in search if ch.isdigit())
+            digits = "".join(ch for ch in search if ch.isdigit())
             if digits and len(digits) <= 12:
-                search_filter |= Q(inbox_order__crm_order_id=int(digits))
+                number = int(digits)
+                search_filter |= (
+                    Q(inbox_order__crm_order_id=number)
+                    | Q(inbox_order__crm_order__original_order__ss_user_id=number)
+                    | Q(product_id=number)
+                    | Q(crm_order_item_id=number)
+                )
             qs = qs.filter(search_filter)
 
         summary = qs.aggregate(
-            pending_quantity=Coalesce(Sum('remaining_quantity'), 0),
-            pending_lines=Count('id'),
-            pending_orders=Count('inbox_order__crm_order_id', distinct=True),
-            pending_parties=Count('inbox_order__crm_order__original_order__ss_user_id', distinct=True),
+            pending_quantity=Coalesce(Sum("remaining_quantity"), Value(0), output_field=IntegerField()),
+            pending_lines=Count("id"),
+            pending_orders=Count("inbox_order__crm_order_id", distinct=True),
+            pending_parties=Count("inbox_order__crm_order__original_order__ss_user_id", distinct=True),
         )
-        product_rows = list(qs.values('product__product_name').annotate(
-            pending_quantity=Coalesce(Sum('remaining_quantity'), 0),
-            pending_lines=Count('id'),
-        ).order_by('-pending_quantity')[:10])
-        trend_rows = list(qs.annotate(
-            day=TruncDate('inbox_order__crm_order__verified_at')
-        ).values('day').annotate(
-            pending_quantity=Coalesce(Sum('remaining_quantity'), 0),
-            pending_lines=Count('id'),
-        ).order_by('day'))
-        crm_rows = list(qs.values(
-            'inbox_order__crm_order__crm_user__name'
-        ).annotate(
-            pending_quantity=Coalesce(Sum('remaining_quantity'), 0),
-            pending_orders=Count('inbox_order__crm_order_id', distinct=True),
-        ).order_by('-pending_quantity')[:10])
+        product_rows = list(
+            qs.values("product__product_name").annotate(
+                pending_quantity=Coalesce(Sum("remaining_quantity"), Value(0), output_field=IntegerField()),
+                pending_lines=Count("id"),
+            ).order_by("-pending_quantity")[:10]
+        )
+        trend_rows = list(
+            qs.annotate(day=TruncDate("inbox_order__crm_order__verified_at"))
+            .values("day").annotate(
+                pending_quantity=Coalesce(Sum("remaining_quantity"), Value(0), output_field=IntegerField()),
+                pending_lines=Count("id"),
+            ).order_by("day")[:180]
+        )
+        crm_rows = list(
+            qs.values("inbox_order__crm_order__crm_user__name")
+            .annotate(
+                pending_quantity=Coalesce(Sum("remaining_quantity"), Value(0), output_field=IntegerField()),
+                pending_orders=Count("inbox_order__crm_order_id", distinct=True),
+            ).order_by("-pending_quantity")[:10]
+        )
 
         try:
-            page = max(1, int(request.query_params.get('page', 1)))
-            page_size = min(100, max(1, int(request.query_params.get('page_size', 50))))
+            page = max(1, int(request.query_params.get("page", 1)))
+            page_size = min(100, max(1, int(request.query_params.get("page_size", 50))))
         except (TypeError, ValueError):
-            return Response({'detail': 'Invalid page or page_size.'}, status=400)
+            return Response({"detail": "Invalid page or page_size."}, status=400)
 
         total = qs.count()
         page_items = qs.order_by(
-            '-inbox_order__crm_order__verified_at',
-            '-inbox_order__crm_order_id',
-            'id',
+            "-inbox_order__crm_order__verified_at", "-inbox_order__crm_order_id", "id"
         )[(page - 1) * page_size:page * page_size]
 
-        grouped = {}
-        for inbox_item in page_items:
-            order = inbox_item.inbox_order.crm_order
-            key = order.pk
-            if key not in grouped:
-                grouped[key] = {
-                    'id': key,
-                    'crm_order_id': key,
-                    'crm_order_code': order_number(order),
-                    'source_order_id': order.original_order.order_id,
-                    'party_name': _party(order),
-                    'party_id': order.original_order.ss_user_id,
-                    'crm_user_name': order.crm_user.name or order.crm_user.user_id,
-                    'verified_at': order.verified_at,
-                    'remarks': order.remarks or '',
-                    'items': [],
-                }
-            item = inbox_item.crm_order_item
-            grouped[key]['items'].append({
-                'id': item.pk,
-                'crm_order_item_id': item.pk,
-                'product_id': item.product_id,
-                'product_name': item.product.product_name,
-                'original_quantity': int(item.quantity),
-                'dispatched_quantity': int(inbox_item.dispatched_quantity or 0),
-                'remaining_quantity': int(inbox_item.remaining_quantity or 0),
+        results = []
+        for line in page_items:
+            order = line.inbox_order.crm_order
+            party = order.original_order.ss_user
+            item = line.crm_order_item
+            results.append({
+                "id": line.pk,
+                "crm_order_id": order.pk,
+                "crm_order_code": order_number(order),
+                "source_order_id": order.original_order.order_id,
+                "party_name": _party(order),
+                "party_id": party.pk,
+                "crm_user_name": order.crm_user.name or order.crm_user.user_id,
+                "product_id": item.product_id,
+                "product_name": item.product.product_name,
+                "original_quantity": int(item.quantity),
+                "dispatched_quantity": int(line.dispatched_quantity or 0),
+                "remaining_quantity": int(line.remaining_quantity or 0),
+                "verified_at": order.verified_at,
+                "remarks": order.remarks or "",
             })
 
         return Response({
-            'count': total,
-            'page': page,
-            'page_size': page_size,
-            'summary': summary,
-            'products': product_rows,
-            'trend': [
-                {'date': row['day'], 'pending_quantity': row['pending_quantity'], 'pending_lines': row['pending_lines']}
+            "count": total, "page": page, "page_size": page_size,
+            "summary": summary, "products": product_rows,
+            "trend": [
+                {"date": row["day"], "pending_quantity": int(row["pending_quantity"] or 0), "pending_lines": int(row["pending_lines"] or 0)}
                 for row in trend_rows
             ],
-            'crms': crm_rows,
-            'results': list(grouped.values()),
-            'has_next': page * page_size < total,
-            'has_previous': page > 1,
-            'period': period,
+            "crms": crm_rows, "results": results,
+            "has_next": page * page_size < total,
+            "has_previous": page > 1, "period": period,
         })
 
 
@@ -704,8 +824,12 @@ class CRMOrderReportView(APIView):
             )
 
             if digits and len(digits) <= 12:
-                search_filter |= Q(
-                    crm_order_id=int(digits)
+                numeric_id = int(digits)
+                search_filter |= (
+                    Q(crm_order_id=numeric_id)
+                    | Q(id=numeric_id)
+                    | Q(product_id=numeric_id)
+                    | Q(crm_order__original_order__ss_user_id=numeric_id)
                 )
 
             qs = qs.filter(search_filter)
