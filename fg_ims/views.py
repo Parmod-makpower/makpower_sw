@@ -608,16 +608,33 @@ def sampling_report(request):
 
 
 
+
 class CRMOrderReportView(APIView):
     """Paged CRM order-item report with dispatch and outstanding balances."""
     permission_classes = [IsFGIMSUser]
 
     def get(self, request):
-        from django.db.models import DecimalField, Value
-        from django.db.models.functions import Coalesce
+        from django.db.models import (
+            DecimalField,
+            ExpressionWrapper,
+            F,
+            IntegerField,
+            OuterRef,
+            Subquery,
+            Sum,
+            Value,
+            Count,
+            Q,
+        )
+        from django.db.models.functions import (
+            Coalesce,
+            Greatest,
+            TruncDate,
+        )
         from orders.models import SSOrderItem
 
         user = request.user
+
         qs = CRMVerifiedOrderItem.objects.select_related(
             "crm_order__crm_user",
             "crm_order__original_order__ss_user",
@@ -629,88 +646,215 @@ class CRMOrderReportView(APIView):
             is_rejected=False,
         )
 
+        # CRM sees only its assigned orders. ADMIN sees all orders.
         if not is_admin(user):
-            qs = qs.filter(crm_order__original_order__assigned_crm=user)
+            qs = qs.filter(
+                crm_order__original_order__assigned_crm=user
+            )
 
-        from_date = parse_date(request.query_params.get("from_date") or "")
-        to_date = parse_date(request.query_params.get("to_date") or "")
+        # Date filters
+        from_date = parse_date(
+            request.query_params.get("from_date") or ""
+        )
+        to_date = parse_date(
+            request.query_params.get("to_date") or ""
+        )
+
         if from_date:
-            start_dt = timezone.make_aware(datetime.combine(from_date, time_type.min))
-            qs = qs.filter(crm_order__verified_at__gte=start_dt)
-        if to_date:
-            end_dt = timezone.make_aware(datetime.combine(to_date + timedelta(days=1), time_type.min))
-            qs = qs.filter(crm_order__verified_at__lt=end_dt)
+            start_dt = timezone.make_aware(
+                datetime.combine(from_date, time_type.min)
+            )
+            qs = qs.filter(
+                crm_order__verified_at__gte=start_dt
+            )
 
-        search = (request.query_params.get("search") or "").strip()
+        if to_date:
+            end_dt = timezone.make_aware(
+                datetime.combine(
+                    to_date + timedelta(days=1),
+                    time_type.min,
+                )
+            )
+            qs = qs.filter(
+                crm_order__verified_at__lt=end_dt
+            )
+
+        # Search
+        search = (
+            request.query_params.get("search") or ""
+        ).strip()
+
         if search:
             search_filter = (
                 Q(product__product_name__icontains=search)
-                | Q(crm_order__original_order__ss_user__party_name__icontains=search)
-                | Q(crm_order__original_order__ss_user__name__icontains=search)
+                | Q(
+                    crm_order__original_order__ss_user__party_name__icontains=search
+                )
+                | Q(
+                    crm_order__original_order__ss_user__name__icontains=search
+                )
                 | Q(crm_order__crm_user__name__icontains=search)
-                | Q(crm_order__original_order__order_id__icontains=search)
+                | Q(
+                    crm_order__original_order__order_id__icontains=search
+                )
             )
-            digits = "".join(ch for ch in search if ch.isdigit())
+
+            digits = "".join(
+                ch for ch in search if ch.isdigit()
+            )
+
             if digits and len(digits) <= 12:
-                search_filter |= Q(crm_order_id=int(digits))
+                search_filter |= Q(
+                    crm_order_id=int(digits)
+                )
+
             qs = qs.filter(search_filter)
 
-        dispatched_subquery = IMSDispatchItem.objects.filter(
-            crm_order_item_id=OuterRef("pk")
-        ).order_by().values("crm_order_item_id").annotate(
-            total=Sum("quantity")
-        ).values("total")[:1]
-        price_subquery = SSOrderItem.objects.filter(
-            order_id=OuterRef("crm_order__original_order_id"),
-            product_id=OuterRef("product_id"),
-        ).order_by("id").values("price")[:1]
+        # Actual dispatch quantity from IMSDispatchItem.
+        # No dispatched_quantity column is required in CRMVerifiedOrderItem.
+        dispatched_subquery = (
+            IMSDispatchItem.objects.filter(
+                crm_order_item_id=OuterRef("pk")
+            )
+            .order_by()
+            .values("crm_order_item_id")
+            .annotate(
+                total=Sum("quantity")
+            )
+            .values("total")[:1]
+        )
 
+        dispatched_expr = Coalesce(
+            Subquery(
+                dispatched_subquery,
+                output_field=IntegerField(),
+            ),
+            Value(0),
+            output_field=IntegerField(),
+        )
+
+        # Unit price from original SS order item.
+        price_subquery = (
+            SSOrderItem.objects.filter(
+                order_id=OuterRef(
+                    "crm_order__original_order_id"
+                ),
+                product_id=OuterRef("product_id"),
+            )
+            .order_by("id")
+            .values("price")[:1]
+        )
+
+        price_expr = Coalesce(
+            Subquery(
+                price_subquery,
+                output_field=DecimalField(
+                    max_digits=10,
+                    decimal_places=2,
+                ),
+            ),
+            Value(0),
+            output_field=DecimalField(
+                max_digits=10,
+                decimal_places=2,
+            ),
+        )
+
+        balance_expr = Greatest(
+            F("quantity") - dispatched_expr,
+            Value(0),
+            output_field=IntegerField(),
+        )
+
+        amount_expr = ExpressionWrapper(
+            F("quantity") * price_expr,
+            output_field=DecimalField(
+                max_digits=18,
+                decimal_places=2,
+            ),
+        )
+
+        # Annotations for individual report rows.
         qs = qs.annotate(
-            dispatched_quantity=Coalesce(
-                Subquery(dispatched_subquery, output_field=IntegerField()),
-                0, output_field=IntegerField(),
-            ),
-            unit_price=Coalesce(
-                Subquery(price_subquery, output_field=DecimalField(max_digits=10, decimal_places=2)),
-                Value(0), output_field=DecimalField(max_digits=10, decimal_places=2),
-            ),
-        ).annotate(
-            balance_quantity=Greatest(
-                F("quantity") - F("dispatched_quantity"),
+            dispatched_quantity=dispatched_expr,
+            unit_price=price_expr,
+            balance_quantity=balance_expr,
+            amount=amount_expr,
+        )
+
+        # Summary: use direct expressions, not annotation aliases.
+        summary = qs.aggregate(
+            total_quantity=Coalesce(
+                Sum("quantity"),
                 Value(0),
                 output_field=IntegerField(),
             ),
-            amount=ExpressionWrapper(
-                F("quantity") * F("unit_price"),
-                output_field=DecimalField(max_digits=18, decimal_places=2),
+            dispatched_quantity=Coalesce(
+                Sum(dispatched_expr),
+                Value(0),
+                output_field=IntegerField(),
+            ),
+            balance_quantity=Coalesce(
+                Sum(balance_expr),
+                Value(0),
+                output_field=IntegerField(),
+            ),
+            total_amount=Coalesce(
+                Sum(amount_expr),
+                Value(0),
+                output_field=DecimalField(
+                    max_digits=18,
+                    decimal_places=2,
+                ),
+            ),
+            item_lines=Count("id"),
+            orders=Count(
+                "crm_order_id",
+                distinct=True,
+            ),
+            parties=Count(
+                "crm_order__original_order__ss_user_id",
+                distinct=True,
             ),
         )
 
-        summary = qs.aggregate(
-            total_quantity=Coalesce(Sum("quantity"), 0),
-            dispatched_quantity=Coalesce(Sum("dispatched_quantity"), 0),
-            balance_quantity=Coalesce(Sum("balance_quantity"), 0),
-            total_amount=Coalesce(Sum("amount"), Value(0), output_field=DecimalField(max_digits=18, decimal_places=2)),
-            item_lines=Count("id"),
-            orders=Count("crm_order_id", distinct=True),
-            parties=Count("crm_order__original_order__ss_user_id", distinct=True),
-        )
-
+        # Pagination
         try:
-            page_size = min(100, max(10, int(request.query_params.get("page_size", 50))))
-            page = max(1, int(request.query_params.get("page", 1)))
+            page_size = min(
+                100,
+                max(
+                    10,
+                    int(request.query_params.get("page_size", 50)),
+                ),
+            )
+            page = max(
+                1,
+                int(request.query_params.get("page", 1)),
+            )
         except (TypeError, ValueError):
-            return Response({"detail": "Invalid page or page_size."}, status=400)
+            return Response(
+                {"detail": "Invalid page or page_size."},
+                status=400,
+            )
+
         total = qs.count()
-        rows = qs.order_by("-crm_order__verified_at", "-crm_order_id", "id")[
-            (page - 1) * page_size: page * page_size
+
+        rows = qs.order_by(
+            "-crm_order__verified_at",
+            "-crm_order_id",
+            "id",
+        )[
+            (page - 1) * page_size:
+            page * page_size
         ]
 
         results = []
+
         for item in rows:
             order = item.crm_order
             ss_order = order.original_order
             party = ss_order.ss_user
+
             results.append({
                 "id": item.pk,
                 "crm_order_id": order.pk,
@@ -718,63 +862,168 @@ class CRMOrderReportView(APIView):
                 "source_order_id": ss_order.order_id,
                 "item_name": item.product.product_name,
                 "product_id": item.product_id,
-                "quantity": int(item.quantity),
+                "quantity": int(item.quantity or 0),
                 "unit_price": str(item.unit_price or 0),
                 "amount": str(item.amount or 0),
-                "date": timezone.localtime(order.verified_at).date().isoformat(),
-                "party_name": party.party_name or party.name or party.user_id or "",
+                "date": (
+                    timezone.localtime(
+                        order.verified_at
+                    ).date().isoformat()
+                    if order.verified_at else None
+                ),
+                "party_name": (
+                    party.party_name
+                    or party.name
+                    or party.user_id
+                    or ""
+                ),
                 "party_id": party.pk,
-                "crm_name": order.crm_user.name or order.crm_user.user_id,
+                "crm_name": (
+                    order.crm_user.name
+                    or order.crm_user.user_id
+                ),
                 "remarks": order.remarks or "",
                 "timestamp": order.verified_at,
-                "dispatched_quantity": int(item.dispatched_quantity or 0),
-                "balance": max(int(item.balance_quantity or 0), 0),
+                "dispatched_quantity": int(
+                    item.dispatched_quantity or 0
+                ),
+                "balance": max(
+                    int(item.balance_quantity or 0),
+                    0,
+                ),
                 "punched": bool(order.punched),
             })
 
-        trend = list(qs.annotate(
-            day=TruncDate("crm_order__verified_at")
-        ).values("day").annotate(
-            order_quantity=Coalesce(Sum("quantity"), 0),
-            dispatched_quantity=Coalesce(Sum("dispatched_quantity"), 0),
-            balance_quantity=Coalesce(Sum("balance_quantity"), 0),
-            amount=Coalesce(Sum("amount"), Value(0), output_field=DecimalField(max_digits=18, decimal_places=2)),
-        ).order_by("day")[:180])
+        # Daily trend: direct expressions for all calculated totals.
+        trend_rows = (
+            qs.annotate(
+                day=TruncDate("crm_order__verified_at")
+            )
+            .values("day")
+            .annotate(
+                order_quantity=Coalesce(
+                    Sum("quantity"),
+                    Value(0),
+                    output_field=IntegerField(),
+                ),
+                dispatched_quantity=Coalesce(
+                    Sum(dispatched_expr),
+                    Value(0),
+                    output_field=IntegerField(),
+                ),
+                balance_quantity=Coalesce(
+                    Sum(balance_expr),
+                    Value(0),
+                    output_field=IntegerField(),
+                ),
+                amount=Coalesce(
+                    Sum(amount_expr),
+                    Value(0),
+                    output_field=DecimalField(
+                        max_digits=18,
+                        decimal_places=2,
+                    ),
+                ),
+            )
+            .order_by("day")[:180]
+        )
 
-        party_rows = list(qs.values(
-            "crm_order__original_order__ss_user__party_name",
-            "crm_order__original_order__ss_user__name",
-        ).annotate(
-            order_quantity=Coalesce(Sum("quantity"), 0),
-            dispatched_quantity=Coalesce(Sum("dispatched_quantity"), 0),
-            balance_quantity=Coalesce(Sum("balance_quantity"), 0),
-            amount=Coalesce(Sum("amount"), Value(0), output_field=DecimalField(max_digits=18, decimal_places=2)),
-            orders=Count("crm_order_id", distinct=True),
-        ).order_by("-balance_quantity")[:10])
-
-        return Response({
-            "count": total, "page": page, "page_size": page_size,
-            "summary": summary,
-            "results": results,
-            "trend": [{
-                "date": row["day"].isoformat() if row["day"] else None,
-                "order_quantity": int(row["order_quantity"] or 0),
-                "dispatched_quantity": int(row["dispatched_quantity"] or 0),
-                "balance_quantity": int(row["balance_quantity"] or 0),
+        trend = [
+            {
+                "date": (
+                    row["day"].isoformat()
+                    if row["day"] else None
+                ),
+                "order_quantity": int(
+                    row["order_quantity"] or 0
+                ),
+                "dispatched_quantity": int(
+                    row["dispatched_quantity"] or 0
+                ),
+                "balance_quantity": int(
+                    row["balance_quantity"] or 0
+                ),
                 "amount": str(row["amount"] or 0),
-            } for row in trend],
-            "parties": [{
-                "party_name": row["crm_order__original_order__ss_user__party_name"]
-                    or row["crm_order__original_order__ss_user__name"] or "—",
-                "order_quantity": int(row["order_quantity"] or 0),
-                "dispatched_quantity": int(row["dispatched_quantity"] or 0),
-                "balance_quantity": int(row["balance_quantity"] or 0),
+            }
+            for row in trend_rows
+        ]
+
+        # Party-wise report
+        party_rows = (
+            qs.values(
+                "crm_order__original_order__ss_user__party_name",
+                "crm_order__original_order__ss_user__name",
+            )
+            .annotate(
+                order_quantity=Coalesce(
+                    Sum("quantity"),
+                    Value(0),
+                    output_field=IntegerField(),
+                ),
+                dispatched_quantity=Coalesce(
+                    Sum(dispatched_expr),
+                    Value(0),
+                    output_field=IntegerField(),
+                ),
+                balance_quantity=Coalesce(
+                    Sum(balance_expr),
+                    Value(0),
+                    output_field=IntegerField(),
+                ),
+                amount=Coalesce(
+                    Sum(amount_expr),
+                    Value(0),
+                    output_field=DecimalField(
+                        max_digits=18,
+                        decimal_places=2,
+                    ),
+                ),
+                orders=Count(
+                    "crm_order_id",
+                    distinct=True,
+                ),
+            )
+            .order_by("-balance_quantity")[:10]
+        )
+
+        parties = [
+            {
+                "party_name": (
+                    row[
+                        "crm_order__original_order__ss_user__party_name"
+                    ]
+                    or row[
+                        "crm_order__original_order__ss_user__name"
+                    ]
+                    or "—"
+                ),
+                "order_quantity": int(
+                    row["order_quantity"] or 0
+                ),
+                "dispatched_quantity": int(
+                    row["dispatched_quantity"] or 0
+                ),
+                "balance_quantity": int(
+                    row["balance_quantity"] or 0
+                ),
                 "amount": str(row["amount"] or 0),
                 "orders": int(row["orders"] or 0),
-            } for row in party_rows],
+            }
+            for row in party_rows
+        ]
+
+        return Response({
+            "count": total,
+            "page": page,
+            "page_size": page_size,
+            "summary": summary,
+            "results": results,
+            "trend": trend,
+            "parties": parties,
             "has_next": page * page_size < total,
             "has_previous": page > 1,
         })
+
 
 def _sales_overview_data(request):
     start=parse_date(request.query_params.get('from_date') or '') or timezone.localdate()-timedelta(days=29)
