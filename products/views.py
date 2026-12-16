@@ -1495,6 +1495,8 @@ def get_all_products_with_salenames(request):
             products = products.filter(show_to_ss=True)
         elif role == "DS":
             products = products.filter(show_to_ds=True)
+        elif role == "ASM":
+            products = products.filter(show_to_ss=True)
         elif role == "DLR":
             products = products.filter(show_to_dlr=True)
 
