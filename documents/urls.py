@@ -3,7 +3,7 @@ from .views import (
     DocumentListCreateView, DocumentDetailView, PageUploadURLView,
     ConfirmPageUploadView, ReplacePageUploadURLView, ReplacePageConfirmView,
     DocumentPageViewURLView, DocumentHistoryView, DocumentAuditView,
-    DocumentReplacementPolicyView, DocumentTeamMembershipView, DocumentTeamMembershipDetailView, DocumentArchiveView,
+    DocumentTeamMembershipView, DocumentTeamMembershipDetailView, DocumentArchiveView,
     DocumentDashboardView, DocumentPageReorderView, DocumentRestoreView,
 )
 
@@ -18,7 +18,6 @@ urlpatterns = [
     path("pages/<int:page_id>/view-urls/", DocumentPageViewURLView.as_view(), name="document-page-view-urls"),
     path("pages/<int:page_id>/history/", DocumentHistoryView.as_view(), name="document-page-history"),
     path("<int:document_id>/audit/", DocumentAuditView.as_view(), name="document-audit"),
-    path("settings/replacement-policies/", DocumentReplacementPolicyView.as_view(), name="document-replacement-policies"),
     path("settings/team-memberships/", DocumentTeamMembershipView.as_view(), name="document-team-memberships"),
     path("settings/team-memberships/<int:pk>/", DocumentTeamMembershipDetailView.as_view(), name="document-team-membership-detail"),
     path("<int:document_id>/pages/reorder/", DocumentPageReorderView.as_view(), name="document-page-reorder"),

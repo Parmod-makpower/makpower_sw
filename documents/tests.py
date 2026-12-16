@@ -1,4 +1,3 @@
-from datetime import timedelta
 from unittest.mock import patch
 
 from django.test import TestCase
@@ -9,7 +8,7 @@ from rest_framework.test import APIClient
 
 from .models import (
     Document, DocumentPage, DocumentTeamMembership,
-    DocumentReplacementPolicy, DocumentUploadSession, DocumentVersion,
+    DocumentUploadSession, DocumentVersion,
 )
 from .permissions import can_view_document
 from .views import _can_replace
@@ -35,38 +34,31 @@ class DocumentAccessTests(TestCase):
         self.assertTrue(can_view_document(self.other, self.doc))
 
 
-class DocumentReplacementPolicyTests(TestCase):
+class DocumentReplacementAccessTests(TestCase):
     def setUp(self):
         User = get_user_model()
         self.owner = User.objects.create_user(mobile="9000000011", role="EMP", password="test")
-        self.account = User.objects.create_user(mobile="9000000012", role="EMP", password="test")
+        self.account_member = User.objects.create_user(mobile="9000000012", role="EMP", password="test")
+        self.account_head = User.objects.create_user(mobile="9000000013", role="EMP", password="test")
+        self.admin = User.objects.create_user(mobile="9000000014", role="ADMIN", password="test")
         self.document = Document.objects.create(
             document_type="SALES", team="SALES", uploaded_by=self.owner, page_count=1,
-            created_at=timezone.now() - timedelta(hours=2), status="ACTIVE",
+            status="ACTIVE",
         )
-        DocumentTeamMembership.objects.create(user=self.owner, team="SALES", can_upload=True)
+        DocumentTeamMembership.objects.create(user=self.account_member, team="ACCOUNT")
+        DocumentTeamMembership.objects.create(user=self.account_head, team="ACCOUNT", is_account_head=True)
 
-    def test_team_default_policy_applies(self):
-        DocumentReplacementPolicy.objects.create(
-            team="SALES", allowed_hours=1, employee_can_replace=True
-        )
+    def test_regular_employee_cannot_replace(self):
         self.assertFalse(_can_replace(self.owner, self.document))
 
-    def test_user_policy_overrides_team_policy(self):
-        DocumentReplacementPolicy.objects.create(
-            team="SALES", allowed_hours=1, employee_can_replace=False
-        )
-        DocumentReplacementPolicy.objects.create(
-            team="SALES", user=self.owner, allowed_hours=24, employee_can_replace=True
-        )
-        self.assertTrue(_can_replace(self.owner, self.document))
+    def test_account_member_without_head_flag_cannot_replace(self):
+        self.assertFalse(_can_replace(self.account_member, self.document))
 
-    def test_account_member_can_override_replacement_window(self):
-        DocumentReplacementPolicy.objects.create(
-            team="SALES", allowed_hours=0, employee_can_replace=False
-        )
-        DocumentTeamMembership.objects.create(user=self.account, team="ACCOUNT")
-        self.assertTrue(_can_replace(self.account, self.document))
+    def test_account_head_can_replace(self):
+        self.assertTrue(_can_replace(self.account_head, self.document))
+
+    def test_admin_can_replace(self):
+        self.assertTrue(_can_replace(self.admin, self.document))
 
 
 class DocumentUploadSessionTests(TestCase):

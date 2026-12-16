@@ -1,11 +1,9 @@
-from datetime import timedelta
-from django.utils import timezone
 from rest_framework import serializers
-from .permissions import is_admin, is_account_member, active_membership
+from .permissions import is_admin, is_account_head, is_account_member, active_membership
 from .services.r2_storage import create_view_url
 from .models import (
     Document, DocumentPage, DocumentVersion, DocumentAuditLog,
-    DocumentReplacementPolicy, DocumentTeamMembership,
+    DocumentTeamMembership,
 )
 
 
@@ -18,28 +16,7 @@ class DocumentPageSerializer(serializers.ModelSerializer):
             return False
         user = request.user
         document = obj.document
-        context = self.context
-        if context.get("doc_is_admin") or context.get("doc_is_account_member"):
-            return True
-        if document.uploaded_by_id != user.id:
-            return False
-        memberships = context.get("doc_upload_memberships")
-        if memberships is None:
-            allowed_upload = active_membership(user, document.team).filter(can_upload=True).exists()
-        else:
-            allowed_upload = memberships.get(document.team, False)
-        if not allowed_upload:
-            return False
-        policies = context.get("doc_replacement_policies")
-        if policies is None:
-            policy = DocumentReplacementPolicy.objects.filter(team=document.team, user=user).first()
-            if policy is None:
-                policy = DocumentReplacementPolicy.objects.filter(team=document.team, user__isnull=True).first()
-        else:
-            policy = policies.get((document.team, user.id)) or policies.get((document.team, None))
-        allowed_hours = policy.allowed_hours if policy else 24
-        enabled = policy.employee_can_replace if policy else True
-        return bool(enabled and allowed_hours > 0 and timezone.now() <= document.created_at + timedelta(hours=allowed_hours))
+        return bool(is_admin(user) or is_account_head(user))
 
     class Meta:
         model = DocumentPage
@@ -110,28 +87,6 @@ class DocumentSerializer(serializers.ModelSerializer):
             details={"document_type": document.document_type, "page_count": document.page_count},
         )
         return document
-
-
-class DocumentReplacementPolicySerializer(serializers.ModelSerializer):
-    user_name = serializers.CharField(source="user.name", read_only=True)
-
-    class Meta:
-        model = DocumentReplacementPolicy
-        fields = ["id", "team", "user", "user_name", "allowed_hours", "employee_can_replace", "updated_at"]
-        read_only_fields = ["id", "updated_at", "user_name"]
-
-    def validate(self, attrs):
-        team = attrs.get("team", getattr(self.instance, "team", None))
-        user = attrs.get("user", getattr(self.instance, "user", None))
-        if team == "ACCOUNT":
-            raise serializers.ValidationError({"team": "ACCOUNT cannot have employee replacement policies."})
-        if user and not DocumentTeamMembership.objects.filter(
-            user=user, team=team, is_active=True
-        ).exists():
-            raise serializers.ValidationError({
-                "user": "The selected user must have an active membership in this team."
-            })
-        return attrs
 
 
 class DocumentVersionSerializer(serializers.ModelSerializer):

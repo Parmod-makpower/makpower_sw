@@ -31,42 +31,6 @@ class DocumentTeamMembership(models.Model):
         return f"{self.user} - {self.team}"
 
 
-class DocumentReplacementPolicy(models.Model):
-    # user=None means a default policy for the whole team.
-    # A user-specific row overrides that team's default policy.
-    team = models.CharField(max_length=20, choices=DocumentTeamMembership.TEAM_CHOICES)
-    user = models.ForeignKey(
-        settings.AUTH_USER_MODEL,
-        null=True,
-        blank=True,
-        on_delete=models.CASCADE,
-        related_name="document_replacement_policies",
-    )
-    allowed_hours = models.PositiveIntegerField(default=24, validators=[MinValueValidator(0)])
-    employee_can_replace = models.BooleanField(default=True)
-    updated_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="updated_document_policies")
-    updated_at = models.DateTimeField(auto_now=True)
-
-    class Meta:
-        constraints = [
-            models.UniqueConstraint(
-                fields=["team"],
-                condition=models.Q(user__isnull=True),
-                name="uniq_doc_team_default_policy",
-            ),
-            models.UniqueConstraint(
-                fields=["team", "user"],
-                condition=models.Q(user__isnull=False),
-                name="uniq_doc_team_user_policy",
-            ),
-        ]
-        indexes = [models.Index(fields=["team", "user"], name="doc_policy_team_user_idx")]
-
-    def __str__(self):
-        target = self.user_id or "TEAM DEFAULT"
-        return f"{self.team} ({target}): {self.allowed_hours} hours"
-
-
 class DocumentUploadSession(models.Model):
     PURPOSE_CHOICES = [
         ("INITIAL", "Initial page upload"),

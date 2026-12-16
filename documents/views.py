@@ -15,15 +15,15 @@ from rest_framework.pagination import PageNumberPagination
 
 from .models import (
     Document, DocumentPage, DocumentVersion, DocumentAuditLog,
-    DocumentReplacementPolicy, DocumentTeamMembership, DocumentUploadSession,
+    DocumentTeamMembership, DocumentUploadSession,
 )
 from .permissions import (
-    is_admin, is_account_member, active_membership,
+    is_admin, is_account_head, is_account_member, active_membership,
     can_view_document, IsDocumentAccountHeadOrAdmin,
 )
 from .serializers import (
     DocumentSerializer, DocumentListSerializer, DocumentVersionSerializer, DocumentAuditLogSerializer,
-    DocumentReplacementPolicySerializer, DocumentTeamMembershipSerializer,
+    DocumentTeamMembershipSerializer,
 )
 from .services.r2_storage import create_upload_urls, object_metadata, create_view_url
 
@@ -186,16 +186,8 @@ class DocumentDetailView(generics.RetrieveAPIView):
     def get_serializer_context(self):
         context = super().get_serializer_context()
         user = self.request.user
-        context["doc_is_admin"] = is_admin(user)
-        context["doc_is_account_member"] = is_account_member(user)
         context["doc_upload_memberships"] = {
             team: can_upload for team, can_upload in active_membership(user).values_list("team", "can_upload")
-        }
-        context["doc_replacement_policies"] = {
-            (policy.team, policy.user_id): policy
-            for policy in DocumentReplacementPolicy.objects.filter(
-                Q(user=user) | Q(user__isnull=True)
-            )
         }
         return context
 
@@ -278,10 +270,18 @@ class ConfirmPageUploadView(APIView):
                 document=locked_document, page=locked_page, user=request.user,
                 action="PAGE_UPLOADED", details={"page_number": locked_page.page_number},
             )
-            if locked_document.pages.filter(is_uploaded=True).count() == locked_document.page_count:
-                locked_document.status = "ACTIVE"
-                locked_document.save(update_fields=["status", "updated_at"])
-        return Response({"message": "Page upload confirmed.", "document_status": locked_document.status})
+        # Check completion after this transaction commits. With parallel page
+        # uploads, doing the count inside each transaction can miss other
+        # pages that are still uncommitted at that moment.
+        uploaded_count = DocumentPage.objects.filter(
+            document_id=document.id, is_uploaded=True
+        ).count()
+        if uploaded_count == document.page_count:
+            Document.objects.filter(pk=document.pk, status="DRAFT").update(
+                status="ACTIVE", updated_at=timezone.now()
+            )
+        document.refresh_from_db(fields=["status"])
+        return Response({"message": "Page upload confirmed.", "document_status": document.status})
 
 
 class ReplacePageUploadURLView(APIView):
@@ -360,27 +360,8 @@ class ReplacePageConfirmView(APIView):
 
 
 def _can_replace(user, document):
-    if is_admin(user) or is_account_member(user):
-        return True
-    if document.uploaded_by_id != user.id:
-        return False
-    membership = active_membership(user, document.team).filter(can_upload=True).first()
-    if not membership:
-        return False
-
-    # A user-specific policy takes precedence over the team's default.
-    policy = DocumentReplacementPolicy.objects.filter(
-        team=document.team, user=user
-    ).first()
-    if policy is None:
-        policy = DocumentReplacementPolicy.objects.filter(
-            team=document.team, user__isnull=True
-        ).first()
-    allowed_hours = policy.allowed_hours if policy else 24
-    enabled = policy.employee_can_replace if policy else True
-    if not enabled or allowed_hours <= 0:
-        return False
-    return timezone.now() <= document.created_at + timedelta(hours=allowed_hours)
+    # Replacement is reserved exclusively for Admin and Account Head.
+    return bool(is_admin(user) or is_account_head(user))
 
 
 class DocumentPageViewURLView(APIView):
@@ -421,26 +402,6 @@ class DocumentAuditView(generics.ListAPIView):
         if not can_view_document(self.request.user, document):
             raise PermissionDenied("You do not have access to this document.")
         return document.audit_logs.select_related("user", "page")
-
-
-class DocumentReplacementPolicyView(generics.ListCreateAPIView):
-    serializer_class = DocumentReplacementPolicySerializer
-    permission_classes = [IsAuthenticated, IsDocumentAccountHeadOrAdmin]
-    queryset = DocumentReplacementPolicy.objects.select_related("user").all().order_by("team", "user_id")
-
-    def create(self, request, *args, **kwargs):
-        serializer = self.get_serializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        policy, _ = DocumentReplacementPolicy.objects.update_or_create(
-            team=serializer.validated_data["team"],
-            user=serializer.validated_data.get("user"),
-            defaults={
-                "allowed_hours": serializer.validated_data["allowed_hours"],
-                "employee_can_replace": serializer.validated_data.get("employee_can_replace", True),
-                "updated_by": request.user,
-            },
-        )
-        return Response(self.get_serializer(policy).data, status=200)
 
 
 class DocumentTeamMembershipView(generics.ListCreateAPIView):

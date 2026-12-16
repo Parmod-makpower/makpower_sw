@@ -1,7 +1,7 @@
 from django.contrib import admin
 from .models import (
     Document, DocumentPage, DocumentVersion, DocumentAuditLog,
-    DocumentTeamMembership, DocumentReplacementPolicy, DocumentUploadSession,
+    DocumentTeamMembership, DocumentUploadSession,
 )
 
 
@@ -22,7 +22,6 @@ class DocumentAdmin(admin.ModelAdmin):
 admin.site.register(DocumentVersion)
 admin.site.register(DocumentAuditLog)
 admin.site.register(DocumentTeamMembership)
-admin.site.register(DocumentReplacementPolicy)
 
 
 @admin.register(DocumentUploadSession)
