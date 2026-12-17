@@ -15,8 +15,8 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # DEBUG = True
 
 
-# SECRET_KEY = os.environ.get("SECRET_KEY")
-# DEBUG = os.environ.get("DEBUG", "False").lower() == "True"
+SECRET_KEY = os.environ.get("SECRET_KEY")
+DEBUG = os.environ.get("DEBUG", "False").lower() == "True"
 
 ALLOWED_HOSTS = ['*']
 
