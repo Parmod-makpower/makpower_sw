@@ -19,6 +19,10 @@ def is_account_member(user):
     return active_membership(user, "ACCOUNT").exists()
 
 
+def primary_assigned_team(user):
+    return active_membership(user).exclude(team="ACCOUNT").order_by("id").values_list("team", flat=True).first()
+
+
 def is_account_head(user):
     return active_membership(user, "ACCOUNT").filter(is_account_head=True).exists()
 
@@ -26,7 +30,7 @@ def is_account_head(user):
 def can_view_document(user, document):
     if is_admin(user) or is_account_member(user):
         return True
-    return document.uploaded_by_id == user.id
+    return primary_assigned_team(user) == document.team
 
 
 class IsDocumentAccountHeadOrAdmin(BasePermission):

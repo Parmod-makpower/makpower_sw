@@ -6,12 +6,13 @@ from django.utils import timezone
 
 class DocumentTeamMembership(models.Model):
     TEAM_CHOICES = [
-        ("SALES", "Sales"),
-        ("PURCHASE", "Purchase"),
+        ("PURCHASE_FG", "Purchase FG"),
+        ("PURCHASE_STORE", "Purchase Store"),
         ("REWORK", "Rework"),
-        ("REJECTION", "Rejection"),
-        ("RETURN", "Return"),
-        ("OTHER", "Other"),
+        ("VENDOR_REJECTION", "Vender Rejection"),
+        ("CUSTOMER_REJECTION", "Customer Rejection"),
+        ("PRODUCTION", "Production"),
+        ("SALES", "Sales"),
         ("ACCOUNT", "Account"),
     ]
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="document_team_memberships")
@@ -139,6 +140,7 @@ class DocumentAuditLog(models.Model):
         ("CREATED", "Created"),
         ("PAGE_UPLOADED", "Page Uploaded"),
         ("REPLACED", "Image Replaced"),
+        ("PAGE_DELETED", "Page Deleted"),
         ("ARCHIVED", "Archived"),
         ("RESTORED", "Restored"),
         ("POLICY_CHANGED", "Replacement Policy Changed"),

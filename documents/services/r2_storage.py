@@ -95,3 +95,20 @@ def create_view_url(key, expires=300):
         Params={"Bucket": bucket_name(), "Key": key},
         ExpiresIn=expires,
     )
+
+
+def delete_objects(keys):
+    """Delete a batch of known object keys from the configured R2 bucket."""
+    keys = list(dict.fromkeys(key for key in keys if key))
+    if not keys:
+        return
+    client = _client()
+    bucket = bucket_name()
+    for offset in range(0, len(keys), 1000):
+        batch = keys[offset:offset + 1000]
+        response = client.delete_objects(
+            Bucket=bucket,
+            Delete={"Objects": [{"Key": key} for key in batch], "Quiet": True},
+        )
+        if response.get("Errors"):
+            raise RuntimeError("One or more R2 objects could not be deleted.")

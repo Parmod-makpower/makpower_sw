@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from .permissions import is_admin, is_account_head, is_account_member, active_membership
+from .permissions import is_admin, is_account_head, is_account_member, active_membership, primary_assigned_team
 from .services.r2_storage import create_view_url
 from .models import (
     Document, DocumentPage, DocumentVersion, DocumentAuditLog,
@@ -16,7 +16,7 @@ class DocumentPageSerializer(serializers.ModelSerializer):
             return False
         user = request.user
         document = obj.document
-        return bool(is_admin(user) or is_account_head(user))
+        return bool(is_admin(user) or is_account_member(user))
 
     class Meta:
         model = DocumentPage
@@ -73,10 +73,10 @@ class DocumentSerializer(serializers.ModelSerializer):
         doc_type = attrs.get("document_type")
         if team == "ACCOUNT":
             raise serializers.ValidationError({"team": "ACCOUNT is reserved for account staff."})
-        if team != doc_type:
-            raise serializers.ValidationError({"team": "Team must match document type."})
-        if not (is_admin(request.user) or is_account_member(request.user)) and not active_membership(request.user, team).filter(can_upload=True).exists():
-            raise serializers.ValidationError("You are not assigned to upload for this team.")
+        if not (is_admin(request.user) or is_account_member(request.user)):
+            assigned = primary_assigned_team(request.user)
+            if team != assigned or not active_membership(request.user, team).filter(can_upload=True).exists():
+                raise serializers.ValidationError("Your department is fixed by Admin. You cannot change it.")
         return attrs
 
     def create(self, validated_data):
@@ -90,9 +90,12 @@ class DocumentSerializer(serializers.ModelSerializer):
 
 
 class DocumentVersionSerializer(serializers.ModelSerializer):
+    replaced_by_name = serializers.CharField(source="replaced_by.name", read_only=True)
+    page_number = serializers.IntegerField(source="page.page_number", read_only=True)
+
     class Meta:
         model = DocumentVersion
-        fields = ["id", "version_number", "replaced_by", "replacement_reason", "created_at"]
+        fields = ["id", "page_number", "version_number", "replaced_by", "replaced_by_name", "replacement_reason", "created_at"]
         read_only_fields = fields
 
 

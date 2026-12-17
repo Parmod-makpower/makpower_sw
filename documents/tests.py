@@ -1,3 +1,4 @@
+from datetime import timedelta
 from unittest.mock import patch
 
 from django.test import TestCase
@@ -19,6 +20,7 @@ class DocumentAccessTests(TestCase):
         User = get_user_model()
         self.owner = User.objects.create_user(mobile="9000000001", role="EMP", password="test")
         self.other = User.objects.create_user(mobile="9000000002", role="EMP", password="test")
+        DocumentTeamMembership.objects.create(user=self.owner, team="SALES")
         self.doc = Document.objects.create(
             document_type="SALES", team="SALES", uploaded_by=self.owner, page_count=1
         )
@@ -51,8 +53,8 @@ class DocumentReplacementAccessTests(TestCase):
     def test_regular_employee_cannot_replace(self):
         self.assertFalse(_can_replace(self.owner, self.document))
 
-    def test_account_member_without_head_flag_cannot_replace(self):
-        self.assertFalse(_can_replace(self.account_member, self.document))
+    def test_account_member_without_head_flag_can_replace(self):
+        self.assertTrue(_can_replace(self.account_member, self.document))
 
     def test_account_head_can_replace(self):
         self.assertTrue(_can_replace(self.account_head, self.document))

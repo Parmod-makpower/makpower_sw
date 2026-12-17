@@ -4,7 +4,7 @@ from .views import (
     ConfirmPageUploadView, ReplacePageUploadURLView, ReplacePageConfirmView,
     DocumentPageViewURLView, DocumentHistoryView, DocumentAuditView,
     DocumentTeamMembershipView, DocumentTeamMembershipDetailView, DocumentArchiveView,
-    DocumentDashboardView, DocumentPageReorderView, DocumentRestoreView,
+    DocumentDashboardView, DocumentPageReorderView, DocumentRestoreView, DocumentPageDeleteView,
 )
 
 urlpatterns = [
@@ -21,6 +21,7 @@ urlpatterns = [
     path("settings/team-memberships/", DocumentTeamMembershipView.as_view(), name="document-team-memberships"),
     path("settings/team-memberships/<int:pk>/", DocumentTeamMembershipDetailView.as_view(), name="document-team-membership-detail"),
     path("<int:document_id>/pages/reorder/", DocumentPageReorderView.as_view(), name="document-page-reorder"),
+    path("<int:document_id>/pages/delete/", DocumentPageDeleteView.as_view(), name="document-page-delete"),
     path("<int:document_id>/archive/", DocumentArchiveView.as_view(), name="document-archive"),
     path("<int:document_id>/restore/", DocumentRestoreView.as_view(), name="document-restore"),
 ]

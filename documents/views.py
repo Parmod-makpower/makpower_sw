@@ -19,13 +19,13 @@ from .models import (
 )
 from .permissions import (
     is_admin, is_account_head, is_account_member, active_membership,
-    can_view_document, IsDocumentAccountHeadOrAdmin,
+    can_view_document, IsDocumentAccountHeadOrAdmin, primary_assigned_team,
 )
 from .serializers import (
     DocumentSerializer, DocumentListSerializer, DocumentVersionSerializer, DocumentAuditLogSerializer,
     DocumentTeamMembershipSerializer,
 )
-from .services.r2_storage import create_upload_urls, object_metadata, create_view_url
+from .services.r2_storage import create_upload_urls, object_metadata, create_view_url, delete_objects
 
 
 REQUIRED_VARIANTS = ("webp",)
@@ -148,7 +148,8 @@ class DocumentListCreateView(generics.ListCreateAPIView):
             uploaded_page_count=Count("pages", filter=Q(pages__is_uploaded=True))
         )
         if not (is_admin(user) or is_account_member(user)):
-            qs = qs.filter(uploaded_by=user)
+            assigned = primary_assigned_team(user)
+            qs = qs.filter(team=assigned)
 
         params = self.request.query_params
         for key, field in [("document_type", "document_type"), ("team", "team"), ("status", "status")]:
@@ -197,7 +198,8 @@ class DocumentDetailView(generics.RetrieveAPIView):
             Prefetch("pages", queryset=DocumentPage.objects.select_related("document"))
         )
         if not (is_admin(user) or is_account_member(user)):
-            qs = qs.filter(uploaded_by=user)
+            assigned = primary_assigned_team(user)
+            qs = qs.filter(team=assigned)
         return qs
 
 
@@ -210,10 +212,7 @@ class PageUploadURLView(APIView):
             return Response({"detail": "You do not have access to this document."}, status=403)
         if document.status != "DRAFT":
             return Response({"detail": "Only draft documents accept initial page uploads."}, status=400)
-        if not (is_admin(request.user) or is_account_member(request.user)) and not (
-            document.uploaded_by_id == request.user.id
-            and active_membership(request.user, document.team).filter(can_upload=True).exists()
-        ):
+        if not (is_admin(request.user) or is_account_member(request.user)) and not active_membership(request.user, document.team).filter(can_upload=True).exists():
             return Response({"detail": "You do not have upload permission for this team."}, status=403)
         try:
             page_number = int(request.data.get("page_number"))
@@ -360,8 +359,8 @@ class ReplacePageConfirmView(APIView):
 
 
 def _can_replace(user, document):
-    # Replacement is reserved exclusively for Admin and Account Head.
-    return bool(is_admin(user) or is_account_head(user))
+    # Every active Account member, Account Head and Admin can replace pages.
+    return bool(is_admin(user) or is_account_member(user))
 
 
 class DocumentPageViewURLView(APIView):
@@ -419,6 +418,49 @@ class DocumentTeamMembershipDetailView(generics.RetrieveUpdateDestroyAPIView):
     queryset = DocumentTeamMembership.objects.select_related("user").all()
 
 
+class DocumentPageDeleteView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, document_id):
+        document = get_object_or_404(Document.objects.prefetch_related("pages"), pk=document_id)
+        if not is_admin(request.user):
+            return Response({"detail": "Only Admin can delete document images."}, status=403)
+        page_ids = request.data.get("page_ids")
+        if not isinstance(page_ids, list) or not page_ids or len(page_ids) != len(set(page_ids)):
+            return Response({"detail": "page_ids must be a non-empty list of unique page IDs."}, status=400)
+        pages = list(document.pages.filter(id__in=page_ids, is_uploaded=True))
+        if len(pages) != len(set(page_ids)):
+            return Response({"detail": "One or more selected pages are invalid."}, status=400)
+        keys = []
+        for page in pages:
+            keys.extend([page.original_key, page.webp_key, page.thumbnail_key])
+            for version in page.versions.all():
+                keys.extend([version.original_key, version.webp_key, version.thumbnail_key])
+        try:
+            delete_objects([key for key in keys if key])
+        except Exception:
+            return Response({"detail": "Storage delete failed. No database records were removed."}, status=503)
+        with transaction.atomic():
+            for page in pages:
+                DocumentAuditLog.objects.create(
+                    document=document, page=page, user=request.user,
+                    action="PAGE_DELETED", details={"page_number": page.page_number}
+                )
+                page.versions.all().delete()
+                page.delete()
+            remaining_pages = list(document.pages.order_by("page_number"))
+            # Move to temporary numbers first to avoid unique(document, page_number) collisions.
+            for index, page in enumerate(remaining_pages, start=1):
+                DocumentPage.objects.filter(pk=page.pk).update(page_number=1000 + index)
+            for index, page in enumerate(remaining_pages, start=1):
+                DocumentPage.objects.filter(pk=page.pk).update(page_number=index)
+            document.page_count = len(remaining_pages)
+            if not remaining_pages:
+                document.status = "ARCHIVED"
+            document.save(update_fields=["page_count", "status", "updated_at"])
+        return Response({"message": f"Deleted {len(pages)} image(s).", "deleted_count": len(pages)})
+
+
 class DocumentPageReorderView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -452,9 +494,10 @@ class DocumentDashboardView(APIView):
         user = request.user
         qs = Document.objects.all()
         if not (is_admin(user) or is_account_member(user)):
-            qs = qs.filter(uploaded_by=user)
+            assigned = primary_assigned_team(user)
+            qs = qs.filter(team=assigned)
         today = timezone.localdate()
-        by_type = list(qs.values("document_type").annotate(count=Count("id")).order_by("document_type"))
+        by_type = list(qs.values("team").annotate(count=Count("id")).order_by("team"))
         return Response({
             "total_documents": qs.count(),
             "today_uploads": qs.filter(created_at__date=today).count(),
@@ -465,12 +508,17 @@ class DocumentDashboardView(APIView):
             "is_account_member": is_account_member(user),
             "is_account_head": active_membership(user, "ACCOUNT").filter(is_account_head=True).exists(),
             "can_manage_settings": is_admin(user) or active_membership(user, "ACCOUNT").filter(is_account_head=True).exists(),
+            "assigned_teams": (
+                [choice[0] for choice in DocumentTeamMembership.TEAM_CHOICES if choice[0] != "ACCOUNT"]
+                if is_admin(user) or is_account_member(user)
+                else ([primary_assigned_team(user)] if primary_assigned_team(user) else [])
+            ),
             "upload_teams": (
                 [choice[0] for choice in DocumentTeamMembership.TEAM_CHOICES if choice[0] != "ACCOUNT"]
                 if is_admin(user) or is_account_member(user)
-                else list(active_membership(user).filter(can_upload=True).exclude(team="ACCOUNT").values_list("team", flat=True).distinct())
+                else ([primary_assigned_team(user)] if primary_assigned_team(user) and active_membership(user, primary_assigned_team(user)).filter(can_upload=True).exists() else [])
             ),
-            "can_upload_documents": is_admin(user) or is_account_member(user) or active_membership(user).filter(can_upload=True).exclude(team="ACCOUNT").exists(),
+            "can_upload_documents": is_admin(user) or is_account_member(user) or bool(primary_assigned_team(user) and active_membership(user, primary_assigned_team(user)).filter(can_upload=True).exists()),
         })
 
 
@@ -483,7 +531,7 @@ class DocumentRestoreView(APIView):
             return Response({"detail": "Only Account Team or Admin can restore."}, status=403)
         if document.status != "ARCHIVED":
             return Response({"detail": "Only archived documents can be restored."}, status=400)
-        if not document.pages.filter(is_uploaded=True).count() == document.page_count:
+        if document.page_count < 1 or not document.pages.filter(is_uploaded=True).count() == document.page_count:
             return Response({"detail": "Document does not have all pages uploaded."}, status=400)
         document.status = "ACTIVE"
         document.save(update_fields=["status", "updated_at"])
