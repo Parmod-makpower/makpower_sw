@@ -4,12 +4,13 @@ from .views import (
     ConfirmPageUploadView, ReplacePageUploadURLView, ReplacePageConfirmView,
     DocumentPageViewURLView, DocumentHistoryView, DocumentAuditView,
     DocumentTeamMembershipView, DocumentTeamMembershipDetailView, DocumentArchiveView,
-    DocumentDashboardView, DocumentPageReorderView, DocumentRestoreView, DocumentPageDeleteView,
+    DocumentDashboardView, DocumentPageReorderView, DocumentRestoreView, DocumentPageDeleteView, DocumentBulkDeleteView,
 )
 
 urlpatterns = [
     path("", DocumentListCreateView.as_view(), name="document-list-create"),
     path("dashboard/", DocumentDashboardView.as_view(), name="document-dashboard"),
+    path("bulk-delete/", DocumentBulkDeleteView.as_view(), name="document-bulk-delete"),
     path("<int:pk>/", DocumentDetailView.as_view(), name="document-detail"),
     path("<int:document_id>/pages/upload-url/", PageUploadURLView.as_view(), name="document-page-upload-url"),
     path("<int:document_id>/pages/<int:page_id>/confirm/", ConfirmPageUploadView.as_view(), name="document-page-confirm"),

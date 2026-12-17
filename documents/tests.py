@@ -1,15 +1,13 @@
-from datetime import timedelta
 from unittest.mock import patch
 
 from django.test import TestCase
-from django.utils import timezone
 from django.urls import reverse
 from django.contrib.auth import get_user_model
 from rest_framework.test import APIClient
 
 from .models import (
     Document, DocumentPage, DocumentTeamMembership,
-    DocumentUploadSession, DocumentVersion,
+    DocumentVersion,
 )
 from .permissions import can_view_document
 from .views import _can_replace
@@ -63,102 +61,36 @@ class DocumentReplacementAccessTests(TestCase):
         self.assertTrue(_can_replace(self.admin, self.document))
 
 
-class DocumentUploadSessionTests(TestCase):
+class DocumentDirectUploadTests(TestCase):
     def setUp(self):
         User = get_user_model()
         self.owner = User.objects.create_user(mobile="9000000021", role="EMP", password="test")
         DocumentTeamMembership.objects.create(user=self.owner, team="SALES", can_upload=True)
-        self.document = Document.objects.create(
-            document_type="SALES", team="SALES", uploaded_by=self.owner, page_count=1
-        )
+        self.document = Document.objects.create(document_type="SALES", team="SALES", uploaded_by=self.owner, page_count=1)
+        self.page = DocumentPage.objects.create(document=self.document, page_number=1)
         self.client = APIClient()
         self.client.force_authenticate(self.owner)
 
     @patch("documents.views.create_upload_urls")
-    def test_initial_upload_creates_server_side_session(self, mocked_create_urls):
-        mocked_create_urls.return_value = {
-            "webp": {"key": "documents/1/1/token/page.webp", "url": "https://example.test/w", "content_type": "image/webp"},
-        }
-        response = self.client.post(
-            reverse("document-page-upload-url", kwargs={"document_id": self.document.id}),
-            {"page_number": 1}, format="json",
-        )
+    def test_upload_url_does_not_create_session(self, mocked_create_urls):
+        mocked_create_urls.return_value = {"webp": {"key": "documents/1/1/token/page.webp", "url": "https://example.test/w", "content_type": "image/webp"}}
+        response = self.client.post(reverse("document-page-upload-url", kwargs={"document_id": self.document.id}), {"page_number": 1}, format="json")
         self.assertEqual(response.status_code, 200)
-        self.assertTrue(response.data.get("upload_session_id"))
-        session = DocumentUploadSession.objects.get(pk=response.data["upload_session_id"])
-        self.assertEqual(session.created_by, self.owner)
-        self.assertEqual(session.purpose, "INITIAL")
-        self.assertEqual(session.status, "PENDING")
-        self.assertEqual(session.object_keys, {"webp": mocked_create_urls.return_value["webp"]["key"]})
-        self.assertEqual(mocked_create_urls.call_args.args[2], ("webp",))
+        self.assertNotIn("upload_session_id", response.data)
+        self.assertEqual(response.data["page_id"], self.page.id)
 
     @patch("documents.views.object_metadata")
-    def test_confirmation_rejects_keys_not_bound_to_session(self, mocked_metadata):
-        page = DocumentPage.objects.create(document=self.document, page_number=1)
-        session = DocumentUploadSession.objects.create(
-            page=page, created_by=self.owner, purpose="INITIAL",
-            object_keys={"webp": "documents/1/1/t1/page.webp"},
-            expires_at=timezone.now() + timedelta(minutes=5),
-        )
-        response = self.client.post(
-            reverse("document-page-confirm", kwargs={"document_id": self.document.id, "page_id": page.id}),
-            {
-                "upload_session_id": session.id,
-                "keys": {"webp": "documents/1/1/attacker/page.webp"},
-            },
-            format="json",
-        )
-        self.assertEqual(response.status_code, 400)
-        mocked_metadata.assert_not_called()
-        session.refresh_from_db()
-        self.assertEqual(session.status, "PENDING")
-
-    @patch("documents.views.object_metadata")
-    def test_confirmed_upload_marks_session_and_document_active(self, mocked_metadata):
-        page = DocumentPage.objects.create(document=self.document, page_number=1)
-        keys = {"webp": "documents/1/1/t2/page.webp"}
-        session = DocumentUploadSession.objects.create(
-            page=page, created_by=self.owner, purpose="INITIAL",
-            object_keys=keys, expires_at=timezone.now() + timedelta(minutes=5),
-        )
-        mocked_metadata.return_value = {"content_length": 1000, "content_type": "image/jpeg"}
-        def metadata_for_key(key):
-            return {
-                "content_length": 1000,
-                "content_type": "image/jpeg" if key.endswith(".jpg") else "image/webp",
-            }
-        mocked_metadata.side_effect = metadata_for_key
-        response = self.client.post(
-            reverse("document-page-confirm", kwargs={"document_id": self.document.id, "page_id": page.id}),
-            {"upload_session_id": session.id, "keys": keys},
-            format="json",
-        )
+    def test_confirm_validates_webp_and_activates_document(self, mocked_metadata):
+        mocked_metadata.return_value = {"content_length": 1000, "content_type": "image/webp"}
+        key = f"documents/{self.document.id}/1/token/page.webp"
+        response = self.client.post(reverse("document-page-confirm", kwargs={"document_id": self.document.id, "page_id": self.page.id}), {"keys": {"webp": key}}, format="json")
         self.assertEqual(response.status_code, 200)
-        page.refresh_from_db()
-        session.refresh_from_db()
+        self.page.refresh_from_db()
         self.document.refresh_from_db()
-        self.assertTrue(page.is_uploaded)
-        self.assertEqual(page.webp_key, keys["webp"])
-        self.assertEqual(page.original_key, "")
-        self.assertEqual(page.thumbnail_key, "")
-        self.assertEqual(session.status, "COMPLETED")
+        self.assertTrue(self.page.is_uploaded)
+        self.assertEqual(self.page.webp_key, key)
         self.assertEqual(self.document.status, "ACTIVE")
 
-    def test_expired_session_is_rejected(self):
-        page = DocumentPage.objects.create(document=self.document, page_number=1)
-        session = DocumentUploadSession.objects.create(
-            page=page, created_by=self.owner, purpose="INITIAL",
-            object_keys={"webp": "b"},
-            expires_at=timezone.now() - timedelta(minutes=1),
-        )
-        response = self.client.post(
-            reverse("document-page-confirm", kwargs={"document_id": self.document.id, "page_id": page.id}),
-            {
-                "upload_session_id": session.id,
-                "keys": session.object_keys,
-            },
-            format="json",
-        )
-        self.assertEqual(response.status_code, 410)
-        session.refresh_from_db()
-        self.assertEqual(session.status, "EXPIRED")
+    def test_confirm_rejects_key_outside_document_path(self):
+        response = self.client.post(reverse("document-page-confirm", kwargs={"document_id": self.document.id, "page_id": self.page.id}), {"keys": {"webp": "documents/999/1/token/page.webp"}}, format="json")
+        self.assertEqual(response.status_code, 400)

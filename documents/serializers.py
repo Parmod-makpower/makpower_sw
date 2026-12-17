@@ -9,6 +9,23 @@ from .models import (
 
 class DocumentPageSerializer(serializers.ModelSerializer):
     can_replace = serializers.SerializerMethodField()
+    webp_url = serializers.SerializerMethodField()
+    thumbnail_url = serializers.SerializerMethodField()
+
+    def _view_url(self, obj):
+        key = obj.webp_key or obj.original_key
+        if not key:
+            return None
+        try:
+            return create_view_url(key, expires=900)
+        except Exception:
+            return None
+
+    def get_webp_url(self, obj):
+        return self._view_url(obj) if obj.is_uploaded else None
+
+    def get_thumbnail_url(self, obj):
+        return self._view_url(obj) if obj.is_uploaded else None
 
     def get_can_replace(self, obj):
         request = self.context.get("request")
@@ -22,7 +39,7 @@ class DocumentPageSerializer(serializers.ModelSerializer):
         model = DocumentPage
         fields = [
             "id", "page_number", "original_size", "optimized_size",
-            "is_uploaded", "created_at", "can_replace",
+            "is_uploaded", "created_at", "can_replace", "webp_url", "thumbnail_url",
         ]
         read_only_fields = fields
 
@@ -92,10 +109,20 @@ class DocumentSerializer(serializers.ModelSerializer):
 class DocumentVersionSerializer(serializers.ModelSerializer):
     replaced_by_name = serializers.CharField(source="replaced_by.name", read_only=True)
     page_number = serializers.IntegerField(source="page.page_number", read_only=True)
+    image_url = serializers.SerializerMethodField()
+
+    def get_image_url(self, obj):
+        key = obj.webp_key or obj.thumbnail_key or obj.original_key
+        if not key:
+            return None
+        try:
+            return create_view_url(key, expires=900)
+        except Exception:
+            return None
 
     class Meta:
         model = DocumentVersion
-        fields = ["id", "page_number", "version_number", "replaced_by", "replaced_by_name", "replacement_reason", "created_at"]
+        fields = ["id", "page_number", "version_number", "replaced_by", "replaced_by_name", "replacement_reason", "created_at", "image_url"]
         read_only_fields = fields
 
 

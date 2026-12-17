@@ -1,4 +1,3 @@
-from datetime import timedelta
 
 from django.conf import settings
 from django.db import transaction
@@ -15,7 +14,7 @@ from rest_framework.pagination import PageNumberPagination
 
 from .models import (
     Document, DocumentPage, DocumentVersion, DocumentAuditLog,
-    DocumentTeamMembership, DocumentUploadSession,
+    DocumentTeamMembership,
 )
 from .permissions import (
     is_admin, is_account_head, is_account_member, active_membership,
@@ -29,7 +28,6 @@ from .services.r2_storage import create_upload_urls, object_metadata, create_vie
 
 
 REQUIRED_VARIANTS = ("webp",)
-UPLOAD_SESSION_MINUTES = 10
 
 
 class DocumentPagination(PageNumberPagination):
@@ -38,98 +36,32 @@ class DocumentPagination(PageNumberPagination):
     max_page_size = 100
 
 
-def _upload_response(document, page, request_user, purpose):
-    """Create and persist the exact keys authorized for this upload session."""
+def _upload_response(document, page):
+    """Issue a short-lived direct-to-R2 URL; no database upload-session row."""
     urls = create_upload_urls(document.id, page.page_number, REQUIRED_VARIANTS)
-    keys = {name: value["key"] for name, value in urls.items()}
-    session = DocumentUploadSession.objects.create(
-        page=page,
-        created_by=request_user,
-        purpose=purpose,
-        object_keys=keys,
-        expires_at=timezone.now() + timedelta(minutes=UPLOAD_SESSION_MINUTES),
-    )
-    return {
-        "page_id": page.id,
-        "upload_session_id": session.id,
-        "expires_at": session.expires_at,
-        "uploads": urls,
-    }
+    return {"page_id": page.id, "uploads": urls, "expires_in": 600}
 
 
-def _validate_upload_session(request, page, purpose):
-    session_id = request.data.get("upload_session_id")
-    if not session_id:
-        return None, Response(
-            {"detail": "upload_session_id is required."},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    session = DocumentUploadSession.objects.filter(
-        pk=session_id,
-        page=page,
-        created_by=request.user,
-        purpose=purpose,
-    ).first()
-    if not session:
-        return None, Response(
-            {"detail": "Upload session was not found for this user/page."},
-            status=status.HTTP_404_NOT_FOUND,
-        )
-    if session.status == "COMPLETED":
-        return None, Response(
-            {"detail": "This upload session has already been completed."},
-            status=status.HTTP_409_CONFLICT,
-        )
-    if session.status != "PENDING" or session.expires_at <= timezone.now():
-        if session.status == "PENDING":
-            session.status = "EXPIRED"
-            session.save(update_fields=["status"])
-        return None, Response(
-            {"detail": "Upload session has expired. Request new upload URLs."},
-            status=status.HTTP_410_GONE,
-        )
-
+def _uploaded_webp(request, page):
     supplied = request.data.get("keys") or {}
-    if not isinstance(supplied, dict) or set(supplied.keys()) != set(REQUIRED_VARIANTS):
-        return None, Response(
-            {"detail": "keys must contain exactly the single webp object."},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-    if supplied != session.object_keys:
-        return None, Response(
-            {"detail": "Object keys do not match this upload session."},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    expected_types = {"webp": "image/webp"}
-    max_sizes = {"webp": getattr(settings, "DOCUMENT_MAX_WEBP_BYTES", 12 * 1024 * 1024)}
-    metadata = {}
+    if not isinstance(supplied, dict) or set(supplied) != {"webp"}:
+        return None, None, Response({"detail": "keys must contain only the WebP object key."}, status=400)
+    key = supplied.get("webp")
+    prefix = f"documents/{page.document_id}/{page.page_number}/"
+    if not isinstance(key, str) or not key.startswith(prefix) or not key.endswith("/page.webp"):
+        return None, None, Response({"detail": "Invalid WebP object key."}, status=400)
     try:
-        for variant in REQUIRED_VARIANTS:
-            item = object_metadata(session.object_keys[variant])
-            if not item:
-                return None, Response(
-                    {"detail": f"Uploaded {variant} object was not found in R2."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            if item["content_type"].split(";")[0].strip().lower() != expected_types[variant]:
-                return None, Response(
-                    {"detail": f"Invalid content type for {variant}."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            if item["content_length"] <= 0 or item["content_length"] > max_sizes[variant]:
-                return None, Response(
-                    {"detail": f"Invalid file size for {variant}."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            metadata[variant] = item
+        metadata = object_metadata(key)
     except Exception:
-        return None, Response(
-            {"detail": "Could not verify uploaded objects in storage. Please retry shortly."},
-            status=status.HTTP_503_SERVICE_UNAVAILABLE,
-        )
-    return (session, metadata), None
+        return None, None, Response({"detail": "Could not verify uploaded image. Please retry."}, status=503)
+    if not metadata:
+        return None, None, Response({"detail": "Uploaded image was not found in storage."}, status=400)
+    if metadata["content_type"].split(";")[0].strip().lower() != "image/webp":
+        return None, None, Response({"detail": "Only optimized WebP images are accepted."}, status=400)
+    max_size = getattr(settings, "DOCUMENT_MAX_WEBP_BYTES", 12 * 1024 * 1024)
+    if metadata["content_length"] <= 0 or metadata["content_length"] > max_size:
+        return None, None, Response({"detail": "Image size is invalid or exceeds the upload limit."}, status=400)
+    return key, metadata, None
 
 
 class DocumentListCreateView(generics.ListCreateAPIView):
@@ -210,8 +142,8 @@ class PageUploadURLView(APIView):
         document = get_object_or_404(Document, pk=document_id)
         if not can_view_document(request.user, document):
             return Response({"detail": "You do not have access to this document."}, status=403)
-        if document.status != "DRAFT":
-            return Response({"detail": "Only draft documents accept initial page uploads."}, status=400)
+        if document.status != "UPLOADING":
+            return Response({"detail": "Only documents being uploaded accept initial page uploads."}, status=400)
         if not (is_admin(request.user) or is_account_member(request.user)) and not active_membership(request.user, document.team).filter(can_upload=True).exists():
             return Response({"detail": "You do not have upload permission for this team."}, status=403)
         try:
@@ -225,7 +157,7 @@ class PageUploadURLView(APIView):
         if page.is_uploaded:
             return Response({"detail": "This page has already been uploaded."}, status=409)
         try:
-            payload = _upload_response(document, page, request.user, "INITIAL")
+            payload = _upload_response(document, page)
         except Exception:
             return Response({"detail": "Storage is unavailable or not configured."}, status=503)
         return Response(payload, status=200)
@@ -239,46 +171,28 @@ class ConfirmPageUploadView(APIView):
         page = get_object_or_404(DocumentPage, pk=page_id, document=document)
         if not can_view_document(request.user, document):
             return Response({"detail": "You do not have access."}, status=403)
-        if document.status != "DRAFT" or page.is_uploaded:
-            return Response({"detail": "This draft page is already uploaded or unavailable."}, status=409)
-
-        validated, error = _validate_upload_session(request, page, "INITIAL")
+        if document.status != "UPLOADING" or page.is_uploaded:
+            return Response({"detail": "This page is already uploaded or unavailable."}, status=409)
+        if not (is_admin(request.user) or is_account_member(request.user)) and not active_membership(request.user, document.team).filter(can_upload=True).exists():
+            return Response({"detail": "You do not have upload permission."}, status=403)
+        key, metadata, error = _uploaded_webp(request, page)
         if error:
             return error
-        session, metadata = validated
-
         with transaction.atomic():
-            locked_session = DocumentUploadSession.objects.select_for_update().get(pk=session.pk)
             locked_page = DocumentPage.objects.select_for_update().get(pk=page.pk)
-            locked_document = Document.objects.select_for_update().get(pk=document.pk)
-            if locked_session.status != "PENDING" or locked_page.is_uploaded or locked_document.status != "DRAFT":
-                return Response({"detail": "Upload has already been confirmed or document state changed."}, status=409)
-
-            keys = locked_session.object_keys
+            if locked_page.is_uploaded:
+                return Response({"detail": "This page was already confirmed."}, status=409)
             locked_page.original_key = ""
-            locked_page.webp_key = keys["webp"]
+            locked_page.webp_key = key
             locked_page.thumbnail_key = ""
-            locked_page.original_size = metadata["webp"]["content_length"]
-            locked_page.optimized_size = metadata["webp"]["content_length"]
+            locked_page.original_size = metadata["content_length"]
+            locked_page.optimized_size = metadata["content_length"]
             locked_page.is_uploaded = True
             locked_page.save()
-            locked_session.status = "COMPLETED"
-            locked_session.completed_at = timezone.now()
-            locked_session.save(update_fields=["status", "completed_at"])
-            DocumentAuditLog.objects.create(
-                document=locked_document, page=locked_page, user=request.user,
-                action="PAGE_UPLOADED", details={"page_number": locked_page.page_number},
-            )
-        # Check completion after this transaction commits. With parallel page
-        # uploads, doing the count inside each transaction can miss other
-        # pages that are still uncommitted at that moment.
-        uploaded_count = DocumentPage.objects.filter(
-            document_id=document.id, is_uploaded=True
-        ).count()
+            DocumentAuditLog.objects.create(document=document, page=locked_page, user=request.user, action="PAGE_UPLOADED", details={"page_number": locked_page.page_number})
+        uploaded_count = DocumentPage.objects.filter(document_id=document.id, is_uploaded=True).count()
         if uploaded_count == document.page_count:
-            Document.objects.filter(pk=document.pk, status="DRAFT").update(
-                status="ACTIVE", updated_at=timezone.now()
-            )
+            Document.objects.filter(pk=document.pk, status="UPLOADING").update(status="ACTIVE", updated_at=timezone.now())
         document.refresh_from_db(fields=["status"])
         return Response({"message": "Page upload confirmed.", "document_status": document.status})
 
@@ -296,7 +210,7 @@ class ReplacePageUploadURLView(APIView):
         if not _can_replace(request.user, document):
             return Response({"detail": "Replacement window has expired or permission is unavailable."}, status=403)
         try:
-            payload = _upload_response(document, page, request.user, "REPLACEMENT")
+            payload = _upload_response(document, page)
         except Exception:
             return Response({"detail": "Storage is unavailable or not configured."}, status=503)
         return Response(payload, status=200)
@@ -315,46 +229,22 @@ class ReplacePageConfirmView(APIView):
         reason = str(request.data.get("reason") or "").strip()[:500]
         if not reason:
             return Response({"detail": "Replacement reason is required."}, status=400)
-
-        validated, error = _validate_upload_session(request, page, "REPLACEMENT")
+        key, metadata, error = _uploaded_webp(request, page)
         if error:
             return error
-        session, metadata = validated
-
         with transaction.atomic():
-            locked_session = DocumentUploadSession.objects.select_for_update().get(pk=session.pk)
             locked_page = DocumentPage.objects.select_for_update().get(pk=page.pk)
-            locked_document = Document.objects.select_for_update().get(pk=document.pk)
-            if locked_session.status != "PENDING" or not locked_page.is_uploaded or locked_document.status != "ACTIVE":
-                return Response({"detail": "Replacement session is no longer valid."}, status=409)
             latest_version = locked_page.versions.aggregate(value=Max("version_number"))["value"] or 0
-            keys = locked_session.object_keys
-            DocumentVersion.objects.create(
-                page=locked_page,
-                version_number=latest_version + 1,
-                original_key=locked_page.original_key,
-                webp_key=locked_page.webp_key,
-                thumbnail_key=locked_page.thumbnail_key,
-                replaced_by=request.user,
-                replacement_reason=reason,
-            )
+            DocumentVersion.objects.create(page=locked_page, version_number=latest_version + 1,
+                original_key=locked_page.original_key, webp_key=locked_page.webp_key,
+                thumbnail_key=locked_page.thumbnail_key, replaced_by=request.user, replacement_reason=reason)
             locked_page.original_key = ""
-            locked_page.webp_key = keys["webp"]
+            locked_page.webp_key = key
             locked_page.thumbnail_key = ""
-            locked_page.original_size = metadata["webp"]["content_length"]
-            locked_page.optimized_size = metadata["webp"]["content_length"]
-            locked_page.save(update_fields=[
-                "original_key", "webp_key", "thumbnail_key",
-                "original_size", "optimized_size",
-            ])
-            locked_session.status = "COMPLETED"
-            locked_session.completed_at = timezone.now()
-            locked_session.save(update_fields=["status", "completed_at"])
-            DocumentAuditLog.objects.create(
-                document=locked_document, page=locked_page, user=request.user,
-                action="REPLACED",
-                details={"reason": reason, "version": latest_version + 1},
-            )
+            locked_page.original_size = metadata["content_length"]
+            locked_page.optimized_size = metadata["content_length"]
+            locked_page.save(update_fields=["original_key", "webp_key", "thumbnail_key", "original_size", "optimized_size"])
+            DocumentAuditLog.objects.create(document=document, page=locked_page, user=request.user, action="REPLACED", details={"reason": reason, "version": latest_version + 1})
         return Response({"message": "Page replaced. Previous version preserved."})
 
 
@@ -501,7 +391,6 @@ class DocumentDashboardView(APIView):
         return Response({
             "total_documents": qs.count(),
             "today_uploads": qs.filter(created_at__date=today).count(),
-            "draft_documents": qs.filter(status="DRAFT").count(),
             "archived_documents": qs.filter(status="ARCHIVED").count(),
             "by_type": by_type,
             "is_admin": is_admin(user),
@@ -552,3 +441,38 @@ class DocumentArchiveView(APIView):
         document.save(update_fields=["status", "updated_at"])
         DocumentAuditLog.objects.create(document=document, user=request.user, action="ARCHIVED")
         return Response({"message": "Document archived."})
+
+
+class DocumentBulkDeleteView(APIView):
+    """Permanently delete selected albums, their pages and replacement versions."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        if not is_admin(request.user):
+            return Response({"detail": "Only Admin can permanently delete albums."}, status=403)
+        document_ids = request.data.get("document_ids")
+        if not isinstance(document_ids, list) or not document_ids or len(document_ids) != len(set(document_ids)):
+            return Response({"detail": "document_ids must be a non-empty list of unique IDs."}, status=400)
+        documents = list(Document.objects.filter(id__in=document_ids).prefetch_related("pages__versions"))
+        if len(documents) != len(document_ids):
+            return Response({"detail": "One or more selected albums were not found."}, status=404)
+        keys = []
+        for document in documents:
+            for page in document.pages.all():
+                keys.extend([page.original_key, page.webp_key, page.thumbnail_key])
+                for version in page.versions.all():
+                    keys.extend([version.original_key, version.webp_key, version.thumbnail_key])
+        try:
+            delete_objects(keys)
+        except Exception:
+            return Response({"detail": "Storage deletion failed. No album records were removed."}, status=503)
+        with transaction.atomic():
+            for document in documents:
+                pages = list(document.pages.all())
+                for page in pages:
+                    page.versions.all().delete()
+                document.audit_logs.all().delete()
+                for page in pages:
+                    page.delete()
+                document.delete()
+        return Response({"message": f"Deleted {len(documents)} album(s) and all their images.", "deleted_count": len(documents)})

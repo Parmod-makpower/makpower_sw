@@ -1,7 +1,7 @@
 from django.contrib import admin
 from .models import (
     Document, DocumentPage, DocumentVersion, DocumentAuditLog,
-    DocumentTeamMembership, DocumentUploadSession,
+    DocumentTeamMembership,
 )
 
 
@@ -23,10 +23,3 @@ admin.site.register(DocumentVersion)
 admin.site.register(DocumentAuditLog)
 admin.site.register(DocumentTeamMembership)
 
-
-@admin.register(DocumentUploadSession)
-class DocumentUploadSessionAdmin(admin.ModelAdmin):
-    list_display = ("id", "page", "created_by", "purpose", "status", "expires_at", "created_at")
-    list_filter = ("purpose", "status", "created_at")
-    search_fields = ("id", "page__document__id", "created_by__user_id", "created_by__mobile")
-    readonly_fields = ("object_keys", "created_at", "completed_at")

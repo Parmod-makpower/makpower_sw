@@ -32,36 +32,6 @@ class DocumentTeamMembership(models.Model):
         return f"{self.user} - {self.team}"
 
 
-class DocumentUploadSession(models.Model):
-    PURPOSE_CHOICES = [
-        ("INITIAL", "Initial page upload"),
-        ("REPLACEMENT", "Page replacement"),
-    ]
-    STATUS_CHOICES = [
-        ("PENDING", "Pending"),
-        ("COMPLETED", "Completed"),
-        ("EXPIRED", "Expired"),
-    ]
-
-    page = models.ForeignKey("DocumentPage", on_delete=models.CASCADE, related_name="upload_sessions")
-    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="document_upload_sessions")
-    purpose = models.CharField(max_length=12, choices=PURPOSE_CHOICES)
-    object_keys = models.JSONField(default=dict)
-    status = models.CharField(max_length=12, choices=STATUS_CHOICES, default="PENDING", db_index=True)
-    expires_at = models.DateTimeField(db_index=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-    completed_at = models.DateTimeField(null=True, blank=True)
-
-    class Meta:
-        indexes = [
-            models.Index(fields=["page", "purpose", "status"], name="doc_upload_page_purp_idx"),
-            models.Index(fields=["created_by", "created_at"], name="doc_upload_user_date_idx"),
-        ]
-
-    def __str__(self):
-        return f"Upload session {self.pk} - {self.purpose} - {self.status}"
-
-
 class Document(models.Model):
     TYPE_CHOICES = [
         ("SALES", "Sales"),
@@ -72,7 +42,7 @@ class Document(models.Model):
         ("OTHER", "Other"),
     ]
     STATUS_CHOICES = [
-        ("DRAFT", "Draft"),
+        ("UPLOADING", "Uploading"),
         ("ACTIVE", "Active"),
         ("ARCHIVED", "Archived"),
     ]
@@ -80,7 +50,7 @@ class Document(models.Model):
     team = models.CharField(max_length=20, choices=DocumentTeamMembership.TEAM_CHOICES, db_index=True)
     uploaded_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="uploaded_documents")
     document_date = models.DateField(null=True, blank=True, db_index=True)
-    status = models.CharField(max_length=12, choices=STATUS_CHOICES, default="DRAFT", db_index=True)
+    status = models.CharField(max_length=12, choices=STATUS_CHOICES, default="UPLOADING", db_index=True)
     page_count = models.PositiveSmallIntegerField(default=1, validators=[MinValueValidator(1), MaxValueValidator(50)])
     created_at = models.DateTimeField(default=timezone.now, db_index=True)
     updated_at = models.DateTimeField(auto_now=True)
