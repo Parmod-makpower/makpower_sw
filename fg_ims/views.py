@@ -771,52 +771,129 @@ class SamplingProductListCreateView(APIView):
         return Response(SamplingProductSerializer(obj).data,status=201)
 
 
+# @api_view(['GET'])
+# @permission_classes([CanViewSamplingReport])
+# def sampling_report(request):
+#     products_qs=IMSSamplingProduct.objects.filter(is_active=True).values('product_id','product__product_name').order_by('product__product_name')
+#     parties_qs=SSOrder.objects.order_by().values('ss_user_id','ss_user__party_name','ss_user__name','ss_user__user_id').distinct()
+#     if not is_admin(request.user):
+#         parties_qs=parties_qs.filter(assigned_crm=request.user)
+#     search=(request.query_params.get('search') or '').strip()
+#     if search:
+#         parties_qs=parties_qs.filter(Q(ss_user__party_name__icontains=search)|Q(ss_user__name__icontains=search)|Q(ss_user__user_id__icontains=search))
+#     product_search=(request.query_params.get('product_search') or '').strip()
+#     if product_search: products_qs=products_qs.filter(product__product_name__icontains=product_search)
+#     if request.query_params.get('product'): products_qs=products_qs.filter(product_id=request.query_params['product'])
+#     parties=list(parties_qs.order_by('ss_user__party_name','ss_user_id'))
+#     products=list(products_qs)
+#     party_ids=[x['ss_user_id'] for x in parties]
+#     product_ids=[x['product_id'] for x in products]
+#     sent_pairs=set()
+#     if party_ids and product_ids:
+#         sent_pairs=set(IMSDispatchItem.objects.filter(dispatch__order__original_order__ss_user_id__in=party_ids,product_id__in=product_ids).values_list('dispatch__order__original_order__ss_user_id','product_id').distinct())
+#         name_to_ids={}
+#         for party in parties:
+#             name=(party['ss_user__party_name'] or party['ss_user__name'] or party['ss_user__user_id'] or '').strip()
+#             if name: name_to_ids.setdefault(name.casefold(),set()).add(party['ss_user_id'])
+#         names=[p['ss_user__party_name'] or p['ss_user__name'] or p['ss_user__user_id'] for p in parties]
+#         out_rows=IMSInOutEntry.objects.filter(direction='OUT',product_id__in=product_ids,received_from__name__in=names).values_list('product_id','received_from__name').distinct()
+#         for product_id,name in out_rows:
+#             for party_id in name_to_ids.get((name or '').strip().casefold(),set()): sent_pairs.add((party_id,product_id))
+#     total_pending=max(len(parties)*len(products)-len(sent_pairs),0)
+#     try:
+#         page_no=max(1,int(request.query_params.get('page',1)))
+#         page_size=min(200,max(1,int(request.query_params.get('page_size',50))))
+#     except (TypeError,ValueError): return Response({'detail':'Invalid page or page_size.'},status=400)
+#     offset=(page_no-1)*page_size
+#     results=[]; pending_index=0
+#     for party in parties:
+#         for product in products:
+#             if (party['ss_user_id'],product['product_id']) in sent_pairs: continue
+#             if offset <= pending_index < offset+page_size:
+#                 results.append({'party_id':party['ss_user_id'],'party_name':party['ss_user__party_name'] or party['ss_user__name'] or party['ss_user__user_id'],
+#                     'product_id':product['product_id'],'product_name':product['product__product_name'],'dispatched_quantity':0,'status':'PENDING'})
+#             pending_index+=1
+#             if pending_index>=offset+page_size: break
+#         if pending_index>=offset+page_size: break
+#     return Response({'count':total_pending,'page':page_no,'page_size':page_size,'results':results,
+#                      'has_next':offset+page_size<total_pending,'has_previous':page_no>1})
+
+
 @api_view(['GET'])
 @permission_classes([CanViewSamplingReport])
 def sampling_report(request):
-    products_qs=IMSSamplingProduct.objects.filter(is_active=True).values('product_id','product__product_name').order_by('product__product_name')
-    parties_qs=SSOrder.objects.order_by().values('ss_user_id','ss_user__party_name','ss_user__name','ss_user__user_id').distinct()
+    """Return the complete CRM/party sampling matrix; all filtering is client-side."""
+    products = list(
+        IMSSamplingProduct.objects.filter(is_active=True)
+        .values('product_id', 'product__product_name')
+        .order_by('product__product_name')
+    )
+    product_ids = [item['product_id'] for item in products]
+
+    parties_qs = SSOrder.objects.select_related('ss_user', 'assigned_crm').order_by()
     if not is_admin(request.user):
-        parties_qs=parties_qs.filter(assigned_crm=request.user)
-    search=(request.query_params.get('search') or '').strip()
-    if search:
-        parties_qs=parties_qs.filter(Q(ss_user__party_name__icontains=search)|Q(ss_user__name__icontains=search)|Q(ss_user__user_id__icontains=search))
-    product_search=(request.query_params.get('product_search') or '').strip()
-    if product_search: products_qs=products_qs.filter(product__product_name__icontains=product_search)
-    if request.query_params.get('product'): products_qs=products_qs.filter(product_id=request.query_params['product'])
-    parties=list(parties_qs.order_by('ss_user__party_name','ss_user_id'))
-    products=list(products_qs)
-    party_ids=[x['ss_user_id'] for x in parties]
-    product_ids=[x['product_id'] for x in products]
-    sent_pairs=set()
+        parties_qs = parties_qs.filter(assigned_crm=request.user)
+
+    # One row per SS party even when it has multiple CRM orders.
+    party_map = {}
+    for order in parties_qs:
+        ss = order.ss_user
+        if not ss:
+            continue
+        party_id = ss.pk
+        if party_id in party_map:
+            continue
+        crm = order.assigned_crm
+        crm_name = ''
+        if crm:
+            crm_name = (crm.get_full_name() or getattr(crm, 'name', '') or
+                        getattr(crm, 'username', '') or str(crm.pk))
+        party_map[party_id] = {
+            'party_id': party_id,
+            'party_name': ss.party_name or ss.name or ss.user_id or str(party_id),
+            'crm_id': getattr(crm, 'pk', None),
+            'crm_name': crm_name,
+            'sampled_product_ids': [],
+        }
+
+    party_ids = list(party_map.keys())
+    sampled_pairs = set()
     if party_ids and product_ids:
-        sent_pairs=set(IMSDispatchItem.objects.filter(dispatch__order__original_order__ss_user_id__in=party_ids,product_id__in=product_ids).values_list('dispatch__order__original_order__ss_user_id','product_id').distinct())
-        name_to_ids={}
-        for party in parties:
-            name=(party['ss_user__party_name'] or party['ss_user__name'] or party['ss_user__user_id'] or '').strip()
-            if name: name_to_ids.setdefault(name.casefold(),set()).add(party['ss_user_id'])
-        names=[p['ss_user__party_name'] or p['ss_user__name'] or p['ss_user__user_id'] for p in parties]
-        out_rows=IMSInOutEntry.objects.filter(direction='OUT',product_id__in=product_ids,received_from__name__in=names).values_list('product_id','received_from__name').distinct()
-        for product_id,name in out_rows:
-            for party_id in name_to_ids.get((name or '').strip().casefold(),set()): sent_pairs.add((party_id,product_id))
-    total_pending=max(len(parties)*len(products)-len(sent_pairs),0)
-    try:
-        page_no=max(1,int(request.query_params.get('page',1)))
-        page_size=min(200,max(1,int(request.query_params.get('page_size',50))))
-    except (TypeError,ValueError): return Response({'detail':'Invalid page or page_size.'},status=400)
-    offset=(page_no-1)*page_size
-    results=[]; pending_index=0
-    for party in parties:
-        for product in products:
-            if (party['ss_user_id'],product['product_id']) in sent_pairs: continue
-            if offset <= pending_index < offset+page_size:
-                results.append({'party_id':party['ss_user_id'],'party_name':party['ss_user__party_name'] or party['ss_user__name'] or party['ss_user__user_id'],
-                    'product_id':product['product_id'],'product_name':product['product__product_name'],'dispatched_quantity':0,'status':'PENDING'})
-            pending_index+=1
-            if pending_index>=offset+page_size: break
-        if pending_index>=offset+page_size: break
-    return Response({'count':total_pending,'page':page_no,'page_size':page_size,'results':results,
-                     'has_next':offset+page_size<total_pending,'has_previous':page_no>1})
+        sampled_pairs = set(
+            IMSDispatchItem.objects.filter(
+                dispatch__order__original_order__ss_user_id__in=party_ids,
+                product_id__in=product_ids,
+                sampling=True,
+            ).values_list(
+                'dispatch__order__original_order__ss_user_id', 'product_id'
+            ).distinct()
+        )
+
+        # Include sampling products recorded through the FG In/Out workflow too.
+        name_to_ids = {}
+        for party in party_map.values():
+            name_to_ids.setdefault(party['party_name'].strip().casefold(), set()).add(party['party_id'])
+        names = [party['party_name'] for party in party_map.values()]
+        out_rows = IMSInOutEntry.objects.filter(
+            direction='OUT', product_id__in=product_ids, received_from__name__in=names
+        ).values_list('product_id', 'received_from__name').distinct()
+        for product_id, name in out_rows:
+            for party_id in name_to_ids.get((name or '').strip().casefold(), set()):
+                sampled_pairs.add((party_id, product_id))
+
+    for party_id, product_id in sampled_pairs:
+        if party_id in party_map:
+            party_map[party_id]['sampled_product_ids'].append(product_id)
+
+    results = sorted(
+        party_map.values(),
+        key=lambda item: (item['crm_name'].casefold(), item['party_name'].casefold(), str(item['party_id']))
+    )
+    return Response({
+        'count': len(results),
+        'results': results,
+        'products': products,
+    })
 
 
 
