@@ -98,6 +98,7 @@ class DocumentSerializer(serializers.ModelSerializer):
         type_by_team = {
             "PURCHASE_FG": "PURCHASE",
             "PURCHASE_STORE": "PURCHASE",
+            "RM_STORE": "PURCHASE",
             "RM_SALE": "SALES",
             "FG_SALE": "SALES",
             "REWORK_SALE": "SALES",

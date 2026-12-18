@@ -8,6 +8,7 @@ class DocumentTeamMembership(models.Model):
     TEAM_CHOICES = [
         ("PURCHASE_FG", "Purchase FG"),
         ("PURCHASE_STORE", "Purchase Store"),
+        ("RM_STORE", "RM Store"),
         ("REWORK", "Rework"),
         ("VENDOR_REJECTION", "Vendor Rejection"),
         ("CUSTOMER_REJECTION", "Customer Rejection"),
