@@ -7,7 +7,7 @@ from django.db import transaction
 from django.http import HttpResponse
 from io import BytesIO
 from openpyxl import Workbook
-from django.db.models import Sum, Count, Q, F, ExpressionWrapper, IntegerField, OuterRef, Subquery, CharField, Value
+from django.db.models import Sum, Count, Q, F, ExpressionWrapper, IntegerField, OuterRef, Subquery, CharField, Value, Exists
 from django.db.models.functions import Coalesce, TruncDate, Greatest, Cast
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -219,93 +219,157 @@ class PendingOrdersView(APIView):
     permission_classes = [CanDispatch]
 
     def get(self, request):
-        qs = DispatchInboxOrder.objects.select_related(
-            'crm_order__original_order__ss_user', 'crm_order__crm_user'
-        ).prefetch_related('items__crm_order_item__product').filter(
-            crm_order__status='APPROVED', crm_order__punched=True,
+        # The order-number list is intentionally tiny: no party, CRM, product,
+        # or item payload is joined/prefetched for the search dropdown.
+        qs = DispatchInboxOrder.objects.filter(
+            crm_order__status="APPROVED",
+            crm_order__punched=True,
             items__isnull=False,
-        ).distinct().order_by('-created_at', '-id')
+            items__crm_order_item__is_rejected=False,
+        ).distinct().order_by("-created_at", "-id")
 
-        search = (request.query_params.get("search") or "").strip()
-        if search:
-            filters = (
-                Q(crm_order__original_order__order_id__icontains=search)
-                | Q(crm_order__crm_user__name__icontains=search)
-                | Q(crm_order__original_order__ss_user__party_name__icontains=search)
-                | Q(crm_order__original_order__ss_user__name__icontains=search)
-            )
-            digits = ''.join(ch for ch in search if ch.isdigit())
-            if digits and len(digits) <= 12:
-                qs = qs.annotate(_crm_order_id_text=Cast("crm_order_id", output_field=CharField()))
-                filters |= Q(crm_order_id=int(digits)) | Q(_crm_order_id_text__icontains=digits)
-            qs = qs.filter(filters)
+        mode = (request.query_params.get("mode") or "detail").lower()
+        if mode == "ids":
+            order_ids = list(qs.values_list("crm_order_id", flat=True))
+            order_map = CRMVerifiedOrder.objects.select_related("crm_user").in_bulk(order_ids)
+            results = [
+                {
+                    "crm_order_id": order_id,
+                    "order_number": order_number(order_map[order_id]),
+                }
+                for order_id in order_ids
+                if order_id in order_map
+            ]
+            return Response({"count": len(results), "results": results})
 
+        order_id = request.query_params.get("order_id")
+        if not order_id:
+            return Response({"detail": "Use mode=ids or provide order_id to load one order."}, status=400)
         try:
-            page = max(1, int(request.query_params.get("page", 1)))
-            page_size = min(50, max(1, int(request.query_params.get("page_size", 20))))
+            order_id = int(order_id)
         except (TypeError, ValueError):
-            return Response({"detail": "Invalid page or page_size."}, status=400)
+            return Response({"detail": "Invalid order_id."}, status=400)
 
-        total = qs.count()
-        inbox_rows = list(qs[(page - 1) * page_size: page * page_size])
+        inbox = qs.filter(crm_order_id=order_id).select_related(
+            "crm_order__original_order__ss_user", "crm_order__crm_user"
+        ).prefetch_related("items__crm_order_item__product").first()
+        if not inbox:
+            return Response({"detail": "This order is no longer pending dispatch."}, status=404)
+
+        order = inbox.crm_order
         snapshots = [
-            snap for inbox in inbox_rows for snap in inbox.items.all()
+            snap for snap in inbox.items.all()
             if not snap.crm_order_item.is_rejected
         ]
         item_ids = [snap.crm_order_item_id for snap in snapshots]
         totals = {
-            row['crm_order_item_id']: row['sent']
+            row["crm_order_item_id"]: int(row["sent"] or 0)
             for row in IMSDispatchItem.objects.filter(
                 crm_order_item_id__in=item_ids
-            ).values('crm_order_item_id').annotate(sent=Coalesce(Sum('quantity'), 0))
+            ).values("crm_order_item_id").annotate(sent=Coalesce(Sum("quantity"), 0))
         }
-        results = []
-        for inbox in inbox_rows:
-            order = inbox.crm_order
-            items = []
-            for snap in inbox.items.all():
-                item = snap.crm_order_item
-                if item.is_rejected:
-                    continue
-                sent = int(totals.get(item.pk, 0))
-                balance = int(item.quantity) - sent
-                if balance > 0:
-                    items.append({
-                        'crm_order_item_id': item.pk,
-                        'product_id': item.product_id,
-                        'product_name': item.product.product_name,
-                        'category': item.product.sub_category or '',
-                        'order_quantity': int(item.quantity),
-                        'dispatched_quantity': sent,
-                        'pending_quantity': balance,
-                        'balance': balance,
-                        'live_stock': None,
-                    })
-            if not items:
-                continue
-            results.append({
-                'inbox_id': inbox.pk,
-                'crm_order_id': order.pk,
-                'order_id': order_number(order),
-                'order_number': order_number(order),
-                'source_order_id': order.original_order.order_id,
-                'dispatch_search_id': str(order.pk),
-                'verified_order_id': order.pk,
-                'order_date': order.original_order.created_at.date() if order.original_order.created_at else None,
-                'verified_at': order.verified_at,
-                'party_name': _party(order),
-                'ss_name': order.original_order.ss_user.name or '',
-                'crm_name': order.crm_user.name or order.crm_user.user_id,
-                'remarks': order.remarks or '',
-                'location_options': ['Delhi', 'Mumbai'],
-                'items': items,
-            })
+
+        items = []
+        for snap in snapshots:
+            item = snap.crm_order_item
+            sent = totals.get(item.pk, 0)
+            balance = max(int(item.quantity) - sent, 0)
+            if balance:
+                items.append({
+                    "crm_order_item_id": item.pk,
+                    "product_id": item.product_id,
+                    "product_name": item.product.product_name,
+                    "category": item.product.sub_category or "",
+                    "order_quantity": int(item.quantity),
+                    "dispatched_quantity": sent,
+                    "pending_quantity": balance,
+                    "balance": balance,
+                    "live_stock": None,
+                })
+
+        if not items:
+            return Response({"detail": "This order has no pending items."}, status=404)
+
         return Response({
-            'count': total, 'page': page, 'page_size': page_size,
-            'results': results,
-            'has_next': page * page_size < total,
-            'has_previous': page > 1,
+            "inbox_id": inbox.pk,
+            "crm_order_id": order.pk,
+            "order_id": order_number(order),
+            "order_number": order_number(order),
+            "source_order_id": order.original_order.order_id,
+            "dispatch_search_id": str(order.pk),
+            "verified_order_id": order.pk,
+            "order_date": order.original_order.created_at.date() if order.original_order.created_at else None,
+            "verified_at": order.verified_at,
+            "party_name": _party(order),
+            "ss_name": order.original_order.ss_user.name or "",
+            "crm_name": order.crm_user.name or order.crm_user.user_id,
+            "remarks": order.remarks or "",
+            "location_options": ["Delhi", "Mumbai"],
+            "items": items,
         })
+
+
+class DispatchTimelineView(APIView):
+    """CRM/admin/dispatch timeline of orders with absolutely no dispatch entry."""
+    permission_classes = [IsFGIMSUser]
+
+    def get(self, request):
+        dispatched_orders = IMSDispatchItem.objects.filter(
+            crm_order_item__crm_order_id=OuterRef("crm_order_id")
+        )
+        qs = DispatchInboxOrder.objects.select_related(
+            "crm_order__original_order__ss_user", "crm_order__crm_user"
+        ).prefetch_related("items__crm_order_item").filter(
+            crm_order__status="APPROVED",
+            crm_order__punched=True,
+            items__isnull=False,
+        ).annotate(
+            has_any_dispatch=Exists(dispatched_orders),
+        ).filter(has_any_dispatch=False).distinct().order_by("-created_at", "-id")
+
+        user = request.user
+        if not is_admin(user) and getattr(user, "role", None) == "CRM":
+            qs = qs.filter(crm_order__original_order__assigned_crm=user)
+
+        period = (request.query_params.get("period") or "today").lower()
+        today = timezone.localdate()
+        if period == "today":
+            qs = qs.filter(created_at__date=today)
+        elif period == "yesterday":
+            qs = qs.filter(created_at__date=today - timedelta(days=1))
+        elif period == "last_7_days":
+            qs = qs.filter(created_at__date__range=(today - timedelta(days=6), today))
+        elif period == "last_30_days":
+            qs = qs.filter(created_at__date__range=(today - timedelta(days=29), today))
+        elif period == "custom":
+            start = parse_date(request.query_params.get("from_date") or "")
+            end = parse_date(request.query_params.get("to_date") or "")
+            if start:
+                qs = qs.filter(created_at__date__gte=start)
+            if end:
+                qs = qs.filter(created_at__date__lte=end)
+
+        rows = []
+        for inbox in qs:
+            order = inbox.crm_order
+            valid_items = [x for x in inbox.items.all() if not x.crm_order_item.is_rejected]
+            if not valid_items:
+                continue
+            rows.append({
+                "inbox_id": inbox.pk,
+                "crm_order_id": order.pk,
+                "order_number": order_number(order),
+                "source_order_id": order.original_order.order_id,
+                "party_name": _party(order),
+                "crm_name": order.crm_user.name or order.crm_user.user_id,
+                "ss_name": order.original_order.ss_user.name or "",
+                "punched_at": inbox.created_at,
+                "verified_at": order.verified_at,
+                "item_count": len(valid_items),
+                "order_quantity": sum(int(x.crm_order_item.quantity) for x in valid_items),
+                "remarks": order.remarks or "",
+            })
+        return Response({"count": len(rows), "results": rows})
 
 
 class DispatchCreateView(APIView):
@@ -460,7 +524,9 @@ class DispatchListView(ListAPIView):
         if p.get('location'): qs=qs.filter(location=p['location'])
         period = (p.get('period') or '').lower()
         today = timezone.localdate()
-        if period in ('latest_day', 'today'):
+        if period == 'today':
+            qs = qs.filter(dispatch_date=today)
+        elif period == 'latest_day':
             latest = qs.order_by('-dispatch_date').values_list('dispatch_date', flat=True).first()
             if latest: qs = qs.filter(dispatch_date=latest)
         elif period == 'yesterday':
@@ -574,7 +640,9 @@ class NotInStockView(APIView):
         start = parse_date(request.query_params.get("from_date") or "")
         end = parse_date(request.query_params.get("to_date") or "")
 
-        if period in ("latest_day", "today"):
+        if period == "today":
+            start = end = today
+        elif period == "latest_day":
             start = end = None
         elif period == "yesterday":
             start = end = today - timedelta(days=1)
@@ -618,7 +686,7 @@ class NotInStockView(APIView):
 
         # Latest Day is the latest date on which an outstanding balance was
         # generated/updated by a dispatch entry.
-        if period in ("latest_day", "today"):
+        if period == "latest_day":
             latest_day = qs.order_by("-dispatch_date").values_list("dispatch_date", flat=True).first()
             start = end = latest_day or today
 
@@ -801,7 +869,9 @@ class CRMOrderReportView(APIView):
         today = timezone.localdate()
         from_date = parse_date(request.query_params.get("from_date") or "")
         to_date = parse_date(request.query_params.get("to_date") or "")
-        if period in ("latest_day", "today"):
+        if period == "today":
+            from_date = to_date = today
+        elif period == "latest_day":
             latest_verified = qs.order_by("-crm_order__verified_at").values_list("crm_order__verified_at", flat=True).first()
             latest_day = timezone.localtime(latest_verified).date() if latest_verified else today
             from_date = to_date = latest_day

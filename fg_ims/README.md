@@ -28,3 +28,12 @@ Dispatch order search is debounced (320 ms), only queries after at least two cha
 - They are not synced back to Google Sheets.
 - Keep the `orders` app and existing CRM records untouched.
 - Run `python manage.py check` and FG IMS tests in the full project environment before deployment.
+
+## Lightweight Dispatch search and timeline (Dec 2026)
+
+- `GET orders/pending-dispatch/?mode=ids` returns only `crm_order_id` and the generated order number. It does not join or serialize party, CRM, or product data for the dropdown.
+- `GET orders/pending-dispatch/?order_id=<id>` loads the selected order and its pending product rows only after the dispatcher selects an order.
+- `GET orders/timeline/` lists approved, punched CRM orders that have **zero** `IMSDispatchItem` entries. An order is removed from this timeline as soon as any item is dispatched, including a partial dispatch. CRM users see only their assigned CRM orders; DIS and ADMIN can see all orders.
+- Timeline date presets are `today`, `yesterday`, `last_7_days`, `last_30_days`, and `custom` (`from_date`, `to_date`).
+- No migration is required for these endpoints; they use the existing dispatch inbox and dispatch item tables.
+- `today` now means the actual local calendar day for CRM Orders, Dispatch Register, and Not In Stock. Legacy `latest_day` remains accepted by the backend for older clients.
