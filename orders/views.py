@@ -495,59 +495,7 @@
 
 #         return get_object_or_404(qs, id=order_id)  # ✅ ID search
 
-# class AddItemToCRMVerifiedOrderView(APIView):
-#     permission_classes = [IsAuthenticated]
 
-#     def post(self, request, pk):
-#         crm_order = get_object_or_404(CRMVerifiedOrder, pk=pk)
-
-#         product_id = request.data.get("product_id")
-#         raw_qty = request.data.get("quantity")
-
-#         if not product_id or not raw_qty:
-#             return Response(
-#                 {"error": "Product ID and quantity are required."},
-#                 status=400
-#             )
-
-#         # ✅ SAFE quantity
-#         try:
-#             quantity = int(raw_qty)
-#         except (TypeError, ValueError):
-#             return Response({"error": "Invalid quantity."}, status=400)
-
-
-#         product = get_object_or_404(Product, product_id=product_id)
-
-#         # ✅ Prevent duplicate product
-#         if CRMVerifiedOrderItem.objects.filter(
-#             crm_order=crm_order, product=product
-#         ).exists():
-#             return Response(
-#                 {"error": "This product is already added in this order."},
-#                 status=400
-#             )
-
-#         # ✅ Stock logic
-#         ss_stock = getattr(product, "ss_virtual_stock", 0)
-#         virtual_stock = getattr(product, "virtual_stock", 0)
-
-#         new_item = CRMVerifiedOrderItem.objects.create(
-#             crm_order=crm_order,
-#             product=product,
-#             quantity=quantity,
-#             ss_virtual_stock=ss_stock if ss_stock > 0 else virtual_stock
-#         )
-
-#         return Response(
-#             {
-#                 "message": "Product added successfully!",
-#                 "item_id": new_item.id,
-#                 "product_name": product.product_name,
-#                 "quantity": quantity,
-#             },
-#             status=201
-#         )
 
 # @api_view(['POST'])
 # def punch_order_to_sheet(request):
@@ -4524,8 +4472,6 @@ class AddItemToCRMVerifiedOrderView(APIView):
 
 
         product = get_object_or_404(Product, product_id=product_id)
-        if not product.is_active:
-            return Response({"error": "Discontinued products cannot be added to a new verified order."}, status=400)
 
         # ✅ Prevent duplicate product
         if CRMVerifiedOrderItem.objects.filter(
@@ -4556,7 +4502,7 @@ class AddItemToCRMVerifiedOrderView(APIView):
             },
             status=201
         )
-
+    
 @api_view(['POST'])
 def punch_order_to_sheet(request):
     try:

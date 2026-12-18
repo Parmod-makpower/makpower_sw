@@ -33,6 +33,21 @@ class DocumentAccessTests(TestCase):
         DocumentTeamMembership.objects.create(user=self.other, team="ACCOUNT")
         self.assertTrue(can_view_document(self.other, self.doc))
 
+    def test_employee_can_view_each_assigned_team(self):
+        DocumentTeamMembership.objects.create(user=self.owner, team="PURCHASE_FG")
+        other_team_doc = Document.objects.create(
+            document_type="PURCHASE", team="PURCHASE_FG",
+            uploaded_by=self.other, page_count=1,
+        )
+        self.assertTrue(can_view_document(self.owner, other_team_doc))
+
+    def test_employee_cannot_view_unassigned_team(self):
+        other_team_doc = Document.objects.create(
+            document_type="PURCHASE", team="PURCHASE_FG",
+            uploaded_by=self.other, page_count=1,
+        )
+        self.assertFalse(can_view_document(self.owner, other_team_doc))
+
 
 class DocumentReplacementAccessTests(TestCase):
     def setUp(self):

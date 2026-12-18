@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from .permissions import is_admin, is_account_head, is_account_member, active_membership, primary_assigned_team
+from .permissions import is_admin, is_account_head, is_account_member, active_membership
 from .services.r2_storage import create_view_url
 from .models import (
     Document, DocumentPage, DocumentVersion, DocumentAuditLog,
@@ -87,13 +87,28 @@ class DocumentSerializer(serializers.ModelSerializer):
     def validate(self, attrs):
         request = self.context["request"]
         team = attrs.get("team")
-        doc_type = attrs.get("document_type")
         if team == "ACCOUNT":
             raise serializers.ValidationError({"team": "ACCOUNT is reserved for account staff."})
         if not (is_admin(request.user) or is_account_member(request.user)):
-            assigned = primary_assigned_team(request.user)
-            if team != assigned or not active_membership(request.user, team).filter(can_upload=True).exists():
-                raise serializers.ValidationError("Your department is fixed by Admin. You cannot change it.")
+            if not team or not active_membership(request.user, team).filter(can_upload=True).exists():
+                raise serializers.ValidationError({"team": "You do not have upload permission for this department."})
+
+        # Team is the detailed access/department category. Document Type stays
+        # the broader reporting category and is derived to prevent mismatches.
+        type_by_team = {
+            "PURCHASE_FG": "PURCHASE",
+            "PURCHASE_STORE": "PURCHASE",
+            "RM_SALE": "SALES",
+            "FG_SALE": "SALES",
+            "REWORK_SALE": "SALES",
+            "SALES": "SALES",
+            "REWORK": "REWORK",
+            "VENDOR_REJECTION": "REJECTION",
+            "CUSTOMER_REJECTION": "REJECTION",
+            "PRODUCTION": "OTHER",
+        }
+        if team in type_by_team:
+            attrs["document_type"] = type_by_team[team]
         return attrs
 
     def create(self, validated_data):

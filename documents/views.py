@@ -18,7 +18,7 @@ from .models import (
 )
 from .permissions import (
     is_admin, is_account_head, is_account_member, active_membership,
-    can_view_document, IsDocumentAccountHeadOrAdmin, primary_assigned_team,
+    can_view_document, IsDocumentAccountHeadOrAdmin,
 )
 from .serializers import (
     DocumentSerializer, DocumentListSerializer, DocumentVersionSerializer, DocumentAuditLogSerializer,
@@ -80,8 +80,8 @@ class DocumentListCreateView(generics.ListCreateAPIView):
             uploaded_page_count=Count("pages", filter=Q(pages__is_uploaded=True))
         )
         if not (is_admin(user) or is_account_member(user)):
-            assigned = primary_assigned_team(user)
-            qs = qs.filter(team=assigned)
+            assigned = list(active_membership(user).exclude(team="ACCOUNT").values_list("team", flat=True))
+            qs = qs.filter(team__in=assigned)
 
         params = self.request.query_params
         for key, field in [("document_type", "document_type"), ("team", "team"), ("status", "status")]:
@@ -130,8 +130,8 @@ class DocumentDetailView(generics.RetrieveAPIView):
             Prefetch("pages", queryset=DocumentPage.objects.select_related("document"))
         )
         if not (is_admin(user) or is_account_member(user)):
-            assigned = primary_assigned_team(user)
-            qs = qs.filter(team=assigned)
+            assigned = list(active_membership(user).exclude(team="ACCOUNT").values_list("team", flat=True))
+            qs = qs.filter(team__in=assigned)
         return qs
 
 
@@ -384,8 +384,8 @@ class DocumentDashboardView(APIView):
         user = request.user
         qs = Document.objects.all()
         if not (is_admin(user) or is_account_member(user)):
-            assigned = primary_assigned_team(user)
-            qs = qs.filter(team=assigned)
+            assigned = list(active_membership(user).exclude(team="ACCOUNT").values_list("team", flat=True))
+            qs = qs.filter(team__in=assigned)
         today = timezone.localdate()
         by_type = list(qs.values("team").annotate(count=Count("id")).order_by("team"))
         return Response({
@@ -400,14 +400,14 @@ class DocumentDashboardView(APIView):
             "assigned_teams": (
                 [choice[0] for choice in DocumentTeamMembership.TEAM_CHOICES if choice[0] != "ACCOUNT"]
                 if is_admin(user) or is_account_member(user)
-                else ([primary_assigned_team(user)] if primary_assigned_team(user) else [])
+                else list(active_membership(user).exclude(team="ACCOUNT").values_list("team", flat=True))
             ),
             "upload_teams": (
                 [choice[0] for choice in DocumentTeamMembership.TEAM_CHOICES if choice[0] != "ACCOUNT"]
                 if is_admin(user) or is_account_member(user)
-                else ([primary_assigned_team(user)] if primary_assigned_team(user) and active_membership(user, primary_assigned_team(user)).filter(can_upload=True).exists() else [])
+                else list(active_membership(user).exclude(team="ACCOUNT").filter(can_upload=True).values_list("team", flat=True))
             ),
-            "can_upload_documents": is_admin(user) or is_account_member(user) or bool(primary_assigned_team(user) and active_membership(user, primary_assigned_team(user)).filter(can_upload=True).exists()),
+            "can_upload_documents": is_admin(user) or is_account_member(user) or active_membership(user).exclude(team="ACCOUNT").filter(can_upload=True).exists(),
         })
 
 

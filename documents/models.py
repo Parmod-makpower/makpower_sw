@@ -9,10 +9,13 @@ class DocumentTeamMembership(models.Model):
         ("PURCHASE_FG", "Purchase FG"),
         ("PURCHASE_STORE", "Purchase Store"),
         ("REWORK", "Rework"),
-        ("VENDOR_REJECTION", "Vender Rejection"),
+        ("VENDOR_REJECTION", "Vendor Rejection"),
         ("CUSTOMER_REJECTION", "Customer Rejection"),
         ("PRODUCTION", "Production"),
-        ("SALES", "Sales"),
+        ("RM_SALE", "RM Sale"),
+        ("FG_SALE", "FG Sale"),
+        ("REWORK_SALE", "Rework Sale"),
+        ("SALES", "Sales (Legacy)"),
         ("ACCOUNT", "Account"),
     ]
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="document_team_memberships")
@@ -38,8 +41,7 @@ class Document(models.Model):
         ("PURCHASE", "Purchase"),
         ("REWORK", "Rework"),
         ("REJECTION", "Rejection"),
-        ("RETURN", "Return"),
-        ("OTHER", "Other"),
+        ("OTHER", "Production"),
     ]
     STATUS_CHOICES = [
         ("UPLOADING", "Uploading"),
