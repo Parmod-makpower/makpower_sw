@@ -1,1371 +1,1172 @@
-from datetime import timedelta, date as date_type, datetime, time as time_type
-import os
-import subprocess
-import sys
+import logging
+import re
+from datetime import timedelta
+from datetime import date, datetime
+from decimal import Decimal
+from io import BytesIO
+from itertools import chain
+
 from django.conf import settings
 from django.db import transaction
-from django.http import HttpResponse
-from io import BytesIO
-from openpyxl import Workbook
-from django.db.models import Sum, Count, Q, F, ExpressionWrapper, IntegerField, OuterRef, Subquery, CharField, Value, Exists
-from django.db.models.functions import Coalesce, TruncDate, Greatest, Cast
+from django.db.models import Sum, Q, Count, Exists, OuterRef
+from django.http import FileResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.utils.dateparse import parse_date
-from rest_framework import status
+from openpyxl import Workbook, load_workbook
+from openpyxl.utils.datetime import from_excel
+from rest_framework.pagination import PageNumberPagination
+from rest_framework.exceptions import ParseError
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from rest_framework.generics import ListAPIView
-from rest_framework.pagination import PageNumberPagination
-from rest_framework.decorators import api_view, permission_classes
+from rest_framework.parsers import MultiPartParser, FormParser
+
 from orders.models import CRMVerifiedOrder, CRMVerifiedOrderItem, SSOrder
 from products.models import Product
 from products.utils import write_to_sheet
-from .models import (DispatchInboxOrder, DispatchInboxItem, IMSDispatch, IMSDispatchItem,
-                     IMSSamplingProduct, ReceivedFromOption, IMSInOutEntry, LegacyDispatchImportJob)
-from .serializers import (DispatchReadSerializer, SamplingProductSerializer,
-                          ReceivedFromSerializer, InOutSerializer)
-from .permissions import IsFGIMSUser, CanDispatch, CanViewSamplingReport, is_admin
+from .models import DispatchInboxOrder, FGTransaction, IMSSamplingProduct, IMSSamplingResult, ReceivedFromOption
+from .permissions import IsFGIMSUser, IsFGIMSAdmin, CanDispatch, CanViewSamplingReport, is_admin
 from .utils import crm_code, order_number
-from .legacy_import import import_legacy_dispatch_workbook
+
+BATCH_SIZE = 800
+logger = logging.getLogger(__name__)
 
 
-def _party(order):
+def parse_import_date(value):
+    """Accept Excel date cells, Excel serials, and common exported date strings."""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, (int, float, Decimal)):
+        try:
+            converted = from_excel(float(value))
+            return converted.date() if isinstance(converted, datetime) else converted
+        except Exception:
+            return None
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    parsed = parse_date(raw[:10])
+    if parsed:
+        return parsed
+    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%m/%d/%Y", "%Y/%m/%d", "%d.%m.%Y", "%d/%m/%y"):
+        try:
+            return datetime.strptime(raw[:10], fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def parse_import_quantity(value):
+    raw = str(value if value is not None else "").strip().replace(",", "")
+    if not raw:
+        raise ValueError("Quantity is blank")
+    number = Decimal(raw)
+    if number != number.to_integral_value():
+        raise ValueError("Quantity must be a whole number")
+    return int(number)
+
+
+def party_for_order(order):
     ss = order.original_order.ss_user
-    return ss.party_name or ss.name or ss.user_id or ''
+    return (ss.party_name or ss.name or ss.user_id or "").strip()
 
 
-def _excel_serial(value):
-    local_value = timezone.localtime(value) if timezone.is_aware(value) else value
-    return (local_value.date() - date_type(1899, 12, 30)).days + (
-        local_value.hour * 3600 + local_value.minute * 60 + local_value.second
+def excel_serial(dt):
+    local = timezone.localtime(dt) if timezone.is_aware(dt) else dt
+    return (local.date() - date(1899, 12, 30)).days + (
+        local.hour * 3600 + local.minute * 60 + local.second + local.microsecond / 1_000_000
     ) / 86400
 
 
-def _write_dispatch_sheet(dispatch_id):
-    """Append one row per dispatched CRM item to the Main FG worksheet."""
-    dispatch = IMSDispatch.objects.select_related(
-        "order__crm_user", "order__original_order__ss_user"
-    ).prefetch_related("items__product").filter(pk=dispatch_id).first()
-    if not dispatch:
-        return
-    try:
-        now = timezone.localtime(timezone.now())
-        order_code = order_number(dispatch.order)
-        crm_item_code = crm_code(dispatch.order.crm_user).lower()
-        serial = _excel_serial(now)
-        rows = [
-            [
-                dispatch.dispatch_date.isoformat(),
-                line.product.product_name,
-                -int(line.quantity),
-                f"{order_code}@{crm_item_code}{line.crm_order_item_id}@{serial:.15f}",
-                dispatch.party_name,
-            ]
-            for line in dispatch.items.all()
-        ]
-        if rows:
-            write_to_sheet(settings.SHEET_ID_NEW, "Main FG", rows)
-        IMSDispatch.objects.filter(pk=dispatch_id).update(
-            sheet_synced_at=timezone.now(), sheet_sync_error=""
-        )
-    except Exception as exc:
-        IMSDispatch.objects.filter(pk=dispatch_id).update(
-            sheet_sync_error=str(exc)[:4000]
-        )
-        import logging
-        logging.getLogger(__name__).exception(
-            "FG IMS dispatch %s saved locally but Google Sheet append failed", dispatch_id
-        )
+def make_sheet_id(order, item, dt):
+    # Keep the exact AP convention already used by the live Sheet writer.
+    order_ref = order_number(order)
+    item_ref = f"{crm_code(order.crm_user).lower()}{item.pk}"
+    return f"{order_ref}@{item_ref}@{excel_serial(dt):.15f}"
 
 
-def _write_inout_sheet(entry_ids):
-    entries = list(
-        IMSInOutEntry.objects.select_related("product", "received_from")
-        .filter(pk__in=entry_ids).order_by("id")
-    )
-    if not entries:
-        return
-    try:
-        rows = []
-        for entry in entries:
-            signed = int(entry.quantity) if entry.direction == "IN" else -int(entry.quantity)
-            serial = _excel_serial(timezone.localtime(timezone.now()))
-            rows.append([
-                entry.transaction_date.isoformat(),
-                entry.product.product_name,
-                signed,
-                f"@{serial:.15f}",
-                entry.received_from.name,
-            ])
+def make_inout_id(dt):
+    return f"@{excel_serial(dt):.15f}"
+
+
+def sheet_append(rows):
+    if rows:
         write_to_sheet(settings.SHEET_ID_NEW, "Main FG", rows)
-        IMSInOutEntry.objects.filter(pk__in=entry_ids).update(
+
+
+def sync_item_balance(item_ids):
+    """Rebuild CRM item balances from quantity and Software-origin dispatches.
+
+    Legacy Google Sheet rows remain reportable but are not re-subtracted because
+    pre-cutover CRM balances may already include those historical dispatches.
+    """
+    ids = list({int(x) for x in item_ids if x})
+    for offset in range(0, len(ids), BATCH_SIZE):
+        batch = ids[offset:offset + BATCH_SIZE]
+        totals = dict(
+            FGTransaction.objects.filter(
+                crm_order_item_id__in=batch,
+                kind=FGTransaction.Kind.DISPATCH,
+                source=FGTransaction.Source.SOFTWARE,
+            ).values("crm_order_item_id").annotate(v=Sum("signed_quantity"))
+            .values_list("crm_order_item_id", "v")
+        )
+        items = list(CRMVerifiedOrderItem.objects.filter(pk__in=batch).only(
+            CRMVerifiedOrderItem._meta.pk.name, "quantity"
+        ))
+        for item in items:
+            item.balance = int(item.quantity or 0) + int(totals.get(item.pk) or 0)
+        if items:
+            CRMVerifiedOrderItem.objects.bulk_update(items, ["balance"], batch_size=BATCH_SIZE)
+
+
+def refresh_inbox_orders_for_items(item_ids, rebuild_balances=True):
+    ids = list({int(x) for x in item_ids if x})
+    if not ids:
+        return
+    if rebuild_balances:
+        sync_item_balance(ids)
+
+    order_ids = set()
+    for offset in range(0, len(ids), BATCH_SIZE):
+        batch = ids[offset:offset + BATCH_SIZE]
+        order_ids.update(CRMVerifiedOrderItem.objects.filter(
+            pk__in=batch
+        ).values_list("crm_order_id", flat=True))
+
+    order_id_list = list(order_ids)
+    cutoff = timezone.localdate() - timedelta(days=44)
+    for offset in range(0, len(order_id_list), BATCH_SIZE):
+        batch = order_id_list[offset:offset + BATCH_SIZE]
+        valid_order_ids = set(CRMVerifiedOrder.objects.filter(
+            pk__in=batch, status="APPROVED", punched=True,
+            verified_at__date__gte=cutoff
+        ).values_list("id", flat=True))
+        pending_order_ids = set(CRMVerifiedOrderItem.objects.filter(
+            crm_order_id__in=valid_order_ids, is_rejected=False, balance__gt=0
+        ).values_list("crm_order_id", flat=True).distinct())
+        non_pending = set(batch) - pending_order_ids
+        if non_pending:
+            DispatchInboxOrder.objects.filter(crm_order_id__in=non_pending).delete()
+        existing = set(DispatchInboxOrder.objects.filter(
+            crm_order_id__in=pending_order_ids
+        ).values_list("crm_order_id", flat=True))
+        missing = pending_order_ids - existing
+        if missing:
+            DispatchInboxOrder.objects.bulk_create(
+                [DispatchInboxOrder(crm_order_id=x) for x in missing],
+                ignore_conflicts=True, batch_size=BATCH_SIZE
+            )
+
+
+def row_data(obj):
+    return {
+        "id": obj.pk, "external_id": obj.external_id, "kind": obj.kind,
+        "transaction_date": obj.transaction_date, "product_id": obj.product_id,
+        "product_name": obj.product.product_name,
+        "signed_quantity": obj.signed_quantity, "quantity": abs(obj.signed_quantity),
+        "direction": obj.kind, "received_from_name": obj.party_name,
+        "party_name": obj.party_name, "location": obj.location, "crm_order_id": obj.crm_order_id,
+        "crm_order_item_id": obj.crm_order_item_id, "source": obj.source,
+        "sheet_synced_at": obj.sheet_synced_at, "sheet_sync_error": obj.sheet_sync_error,
+        "created_by_id": obj.created_by_id,
+    }
+
+
+def append_transactions_to_sheet(objects):
+    objects = list(objects)
+    if not objects:
+        return
+    ids = [x.pk for x in objects]
+    try:
+        sheet_append([[
+            x.transaction_date.isoformat(), x.product.product_name,
+            int(x.signed_quantity), x.external_id, x.party_name
+        ] for x in objects])
+        FGTransaction.objects.filter(pk__in=ids).update(
             sheet_synced_at=timezone.now(), sheet_sync_error=""
         )
     except Exception as exc:
-        IMSInOutEntry.objects.filter(pk__in=entry_ids).update(
-            sheet_sync_error=str(exc)[:4000]
-        )
+        FGTransaction.objects.filter(pk__in=ids).update(sheet_sync_error=str(exc)[:4000])
 
 
-class FGIMSPagination(PageNumberPagination):
+class Pagination(PageNumberPagination):
     page_size = 50
-    page_size_query_param = 'page_size'
-    max_page_size = 100
-
-
-class LegacyDispatchTemplateView(APIView):
-    permission_classes = [CanDispatch]
-
-    def get(self, request):
-        workbook = Workbook()
-        sheet = workbook.active
-        sheet.title = "Legacy Dispatch"
-        sheet.append(["Date", "Item Code", "Quantity", "Order Item Reference", "Party"])
-        sheet.append(["2026-12-16", "DC08", -240, "AM-AP11234@am-ap199316@46372.8035777431", "MOBILE NETWORK RANCHI"])
-        sheet.freeze_panes = "A2"
-        sheet.auto_filter.ref = "A1:E1"
-        for column, width in {"A": 15, "B": 18, "C": 14, "D": 58, "E": 32}.items():
-            sheet.column_dimensions[column].width = width
-        output = BytesIO()
-        workbook.save(output)
-        response = HttpResponse(
-            output.getvalue(),
-            content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )
-        response["Content-Disposition"] = 'attachment; filename="fg-ims-legacy-dispatch-template.xlsx"'
-        return response
-
-
-class LegacyDispatchImportView(APIView):
-    permission_classes = [CanDispatch]
-
-    def post(self, request):
-        upload = request.FILES.get("file")
-        if not upload:
-            return Response({"detail": "Please select an Excel file."}, status=400)
-        if not upload.name.lower().endswith((".xlsx", ".xlsm")):
-            return Response({"detail": "Only .xlsx or .xlsm Excel files are supported."}, status=400)
-        if upload.size > 50 * 1024 * 1024:
-            return Response({"detail": "File size must be 50 MB or less."}, status=400)
-        job = LegacyDispatchImportJob.objects.create(
-            file=upload, created_by=request.user
-        )
-        # Do not queue a job unless the storage backend confirms the upload exists.
-        if not job.file or not job.file.storage.exists(job.file.name):
-            job.delete()
-            return Response({
-                "detail": "Excel upload was received but could not be verified in media storage. Check MEDIA_ROOT / storage configuration and try again."
-            }, status=500)
-        return Response({
-            "id": job.pk, "status": job.status,
-            "file_name": os.path.basename(job.file.name),
-            "detail": "Excel saved successfully. Click Start Import to process it.",
-        }, status=202)
-
-
-class LegacyDispatchImportStartView(APIView):
-    permission_classes = [CanDispatch]
-
-    def post(self, request, pk):
-        job = get_object_or_404(LegacyDispatchImportJob, pk=pk)
-        if not is_admin(request.user) and job.created_by_id != request.user.id:
-            return Response({"detail": "You cannot start this import job."}, status=403)
-        if job.status == LegacyDispatchImportJob.Status.PROCESSING:
-            return Response({"id": job.pk, "status": job.status, "detail": "Import is already processing."}, status=200)
-        if job.status != LegacyDispatchImportJob.Status.QUEUED:
-            return Response({"detail": f"Only queued jobs can be started. Current status: {job.status}. Upload the Excel again for a fresh job."}, status=409)
-        if not job.file or not job.file.storage.exists(job.file.name):
-            return Response({"detail": "The uploaded Excel file is missing from media storage. Please upload it again."}, status=409)
-
-        command = [sys.executable, "manage.py", "process_fg_ims_imports", "--once", "--job-id", str(job.pk)]
-        popen_kwargs = {
-            "cwd": str(settings.BASE_DIR),
-            "stdin": subprocess.DEVNULL,
-            "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL,
-            "close_fds": True,
-        }
-        if os.name == "nt":
-            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-        else:
-            popen_kwargs["start_new_session"] = True
-        try:
-            subprocess.Popen(command, **popen_kwargs)
-        except Exception as exc:
-            return Response({"detail": f"Could not start the import worker: {exc}"}, status=500)
-        return Response({"id": job.pk, "status": job.status, "detail": "Import worker started."}, status=202)
-
-
-class LegacyDispatchImportStatusView(APIView):
-    permission_classes = [CanDispatch]
-
-    def get(self, request, pk):
-        job = get_object_or_404(LegacyDispatchImportJob, pk=pk)
-        if not is_admin(request.user) and job.created_by_id != request.user.id:
-            return Response({"detail": "You cannot view this import job."}, status=403)
-        return Response({
-            "id": job.pk, "status": job.status,
-            "rows_read": job.rows_read, "valid_rows": job.valid_rows,
-            "created": job.created_count, "updated": job.updated_count,
-            "unchanged": job.unchanged_count, "skipped": job.skipped_count,
-            "errors": job.error_report, "error_message": job.error_message,
-            "created_at": job.created_at, "started_at": job.started_at,
-            "finished_at": job.finished_at,
-        })
+    page_size_query_param = "page_size"
+    max_page_size = 200
 
 
 class PendingOrdersView(APIView):
     permission_classes = [CanDispatch]
 
     def get(self, request):
-        # The order-number list is intentionally tiny: no party, CRM, product,
-        # or item payload is joined/prefetched for the search dropdown.
-        qs = DispatchInboxOrder.objects.filter(
-            crm_order__status="APPROVED",
-            crm_order__punched=True,
-            items__isnull=False,
-            items__crm_order_item__is_rejected=False,
-        ).distinct().order_by("-created_at", "-id")
-
-        mode = (request.query_params.get("mode") or "detail").lower()
+        from_date = timezone.localdate() - timedelta(days=44)
+        candidates = CRMVerifiedOrder.objects.filter(
+            status="APPROVED", punched=True, verified_at__date__gte=from_date
+        )
+        if not is_admin(request.user) and request.user.role == "CRM":
+            candidates = candidates.filter(crm_user=request.user)
+        # Balance is the source of truth. Do not require a marker row to load an
+        # order; a stale/missing inbox marker must never hide an otherwise pending order.
+        qs = candidates.filter(
+            items__is_rejected=False, items__balance__gt=0
+        ).distinct().select_related(
+            "crm_user", "original_order__ss_user"
+        ).order_by("-verified_at", "-id")
+        mode = (request.query_params.get("mode") or "ids").lower()
+        term = (request.query_params.get("search") or "").strip()
+        if term:
+            qs = qs.filter(
+                Q(original_order__order_id__icontains=term) |
+                Q(original_order__ss_user__party_name__icontains=term) |
+                Q(original_order__ss_user__name__icontains=term) |
+                Q(crm_user__name__icontains=term) |
+                Q(pk__icontains=term)
+            )
         if mode == "ids":
-            order_ids = list(qs.values_list("crm_order_id", flat=True))
-            order_map = CRMVerifiedOrder.objects.select_related("crm_user").in_bulk(order_ids)
-            results = [
-                {
-                    "crm_order_id": order_id,
-                    "order_number": order_number(order_map[order_id]),
-                }
-                for order_id in order_ids
-                if order_id in order_map
-            ]
+            orders = list(qs[:500])
+            results = [{
+                "crm_order_id": o.pk, "order_id": order_number(o),
+                "order_number": order_number(o), "party_name": party_for_order(o),
+                "verified_at": o.verified_at, "order_date": o.original_order.created_at,
+                "crm_name": o.crm_user.name or o.crm_user.user_id,
+            } for o in orders]
             return Response({"count": len(results), "results": results})
-
         order_id = request.query_params.get("order_id")
         if not order_id:
-            return Response({"detail": "Use mode=ids or provide order_id to load one order."}, status=400)
-        try:
-            order_id = int(order_id)
-        except (TypeError, ValueError):
-            return Response({"detail": "Invalid order_id."}, status=400)
-
-        inbox = qs.filter(crm_order_id=order_id).select_related(
-            "crm_order__original_order__ss_user", "crm_order__crm_user"
-        ).prefetch_related("items__crm_order_item__product").first()
-        if not inbox:
-            return Response({"detail": "This order is no longer pending dispatch."}, status=404)
-
-        order = inbox.crm_order
-        snapshots = [
-            snap for snap in inbox.items.all()
-            if not snap.crm_order_item.is_rejected
-        ]
-        item_ids = [snap.crm_order_item_id for snap in snapshots]
-        totals = {
-            row["crm_order_item_id"]: int(row["sent"] or 0)
-            for row in IMSDispatchItem.objects.filter(
-                crm_order_item_id__in=item_ids
-            ).values("crm_order_item_id").annotate(sent=Coalesce(Sum("quantity"), 0))
-        }
-
-        items = []
-        for snap in snapshots:
-            item = snap.crm_order_item
-            sent = totals.get(item.pk, 0)
-            balance = max(int(item.quantity) - sent, 0)
-            if balance:
-                items.append({
-                    "crm_order_item_id": item.pk,
-                    "product_id": item.product_id,
+            return Response({"detail": "order_id is required to load an order."}, status=400)
+        order = get_object_or_404(qs, pk=order_id)
+        items = list(
+            order.items.select_related("product")
+            .filter(is_rejected=False, balance__gt=0)
+            .only(
+                CRMVerifiedOrderItem._meta.pk.name,
+                "quantity", "balance", "product_id", "product__product_name"
+            )
+        )
+        result_items = []
+        for item in items:
+            balance = int(item.balance or 0)
+            dispatched = int(item.quantity or 0) - balance
+            if balance > 0:
+                result_items.append({
+                    "crm_order_item_id": item.pk, "product_id": item.product_id,
                     "product_name": item.product.product_name,
-                    "category": item.product.sub_category or "",
-                    "order_quantity": int(item.quantity),
-                    "dispatched_quantity": sent,
-                    "pending_quantity": balance,
-                    "balance": balance,
-                    "live_stock": None,
+                    "order_quantity": int(item.quantity or 0), "dispatched_quantity": dispatched,
+                    "pending_quantity": balance, "balance": balance,
                 })
-
-        if not items:
-            return Response({"detail": "This order has no pending items."}, status=404)
-
+        if not result_items:
+            return Response({"detail": "This order is fully dispatched."}, status=404)
         return Response({
-            "inbox_id": inbox.pk,
-            "crm_order_id": order.pk,
-            "order_id": order_number(order),
-            "order_number": order_number(order),
-            "source_order_id": order.original_order.order_id,
-            "dispatch_search_id": str(order.pk),
-            "verified_order_id": order.pk,
-            "order_date": order.original_order.created_at.date() if order.original_order.created_at else None,
-            "verified_at": order.verified_at,
-            "party_name": _party(order),
-            "ss_name": order.original_order.ss_user.name or "",
+            "crm_order_id": order.pk, "order_id": order_number(order),
+            "order_number": order_number(order), "party_name": party_for_order(order),
+            "verified_at": order.verified_at, "order_date": order.original_order.created_at,
             "crm_name": order.crm_user.name or order.crm_user.user_id,
-            "remarks": order.remarks or "",
-            "location_options": ["Delhi", "Mumbai"],
-            "items": items,
+            "ss_name": order.original_order.ss_user.name or "",
+            "remarks": order.remarks or "", "location_options": ["Delhi", "Mumbai"],
+            "items": result_items,
         })
 
 
-class DispatchTimelineView(APIView):
-    """CRM/admin/dispatch timeline of orders with absolutely no dispatch entry."""
-    permission_classes = [IsFGIMSUser]
+class PendingTimelineView(APIView):
+    """Orders with a positive balance and no dispatch transaction yet."""
+    permission_classes = [CanDispatch]
 
     def get(self, request):
-        dispatched_orders = IMSDispatchItem.objects.filter(
-            crm_order_item__crm_order_id=OuterRef("crm_order_id")
+        cutoff = timezone.localdate() - timedelta(days=44)
+        dispatches = FGTransaction.objects.filter(
+            kind=FGTransaction.Kind.DISPATCH
+        ).filter(
+            Q(crm_order_id=OuterRef("pk"))
+            | Q(crm_order_item__crm_order_id=OuterRef("pk"))
         )
-        qs = DispatchInboxOrder.objects.select_related(
-            "crm_order__original_order__ss_user", "crm_order__crm_user"
-        ).prefetch_related("items__crm_order_item").filter(
-            crm_order__status="APPROVED",
-            crm_order__punched=True,
-            items__isnull=False,
+        pending_items = CRMVerifiedOrderItem.objects.filter(
+            crm_order_id=OuterRef("pk"), is_rejected=False, balance__gt=0
+        )
+        qs = CRMVerifiedOrder.objects.filter(
+            status="APPROVED", punched=True, verified_at__date__gte=cutoff,
         ).annotate(
-            has_any_dispatch=Exists(dispatched_orders),
-        ).filter(has_any_dispatch=False).distinct().order_by("-created_at", "-id")
+            has_dispatch=Exists(dispatches),
+            has_pending_items=Exists(pending_items),
+            item_count=Count("items", filter=Q(items__is_rejected=False), distinct=True),
+            order_quantity=Sum("items__quantity", filter=Q(items__is_rejected=False)),
+        ).filter(
+            has_dispatch=False, has_pending_items=True
+        ).select_related(
+            "crm_user", "original_order__ss_user"
+        ).order_by("-verified_at", "-pk").distinct()
 
-        user = request.user
-        if not is_admin(user) and getattr(user, "role", None) == "CRM":
-            qs = qs.filter(crm_order__original_order__assigned_crm=user)
+        if not is_admin(request.user) and request.user.role == "CRM":
+            qs = qs.filter(crm_user=request.user)
 
-        period = (request.query_params.get("period") or "today").lower()
-        today = timezone.localdate()
-        if period == "today":
-            qs = qs.filter(created_at__date=today)
-        elif period == "yesterday":
-            qs = qs.filter(created_at__date=today - timedelta(days=1))
-        elif period == "last_7_days":
-            qs = qs.filter(created_at__date__range=(today - timedelta(days=6), today))
-        elif period == "last_30_days":
-            qs = qs.filter(created_at__date__range=(today - timedelta(days=29), today))
-        elif period == "custom":
-            start = parse_date(request.query_params.get("from_date") or "")
-            end = parse_date(request.query_params.get("to_date") or "")
-            if start:
-                qs = qs.filter(created_at__date__gte=start)
-            if end:
-                qs = qs.filter(created_at__date__lte=end)
-
-        rows = []
-        for inbox in qs:
-            order = inbox.crm_order
-            valid_items = [x for x in inbox.items.all() if not x.crm_order_item.is_rejected]
-            if not valid_items:
-                continue
-            rows.append({
-                "inbox_id": inbox.pk,
-                "crm_order_id": order.pk,
+        page = Pagination()
+        rows = page.paginate_queryset(qs, request)
+        results = []
+        for order in rows:
+            results.append({
+                "id": order.pk,
+                "inbox_id": order.pk,
                 "order_number": order_number(order),
-                "source_order_id": order.original_order.order_id,
-                "party_name": _party(order),
+                "party_name": party_for_order(order),
                 "crm_name": order.crm_user.name or order.crm_user.user_id,
                 "ss_name": order.original_order.ss_user.name or "",
-                "punched_at": inbox.created_at,
+                "source_order_id": order.original_order.order_id,
+                "punched_at": order.verified_at,
                 "verified_at": order.verified_at,
-                "item_count": len(valid_items),
-                "order_quantity": sum(int(x.crm_order_item.quantity) for x in valid_items),
+                "item_count": int(order.item_count or 0),
+                "order_quantity": int(order.order_quantity or 0),
                 "remarks": order.remarks or "",
             })
-        return Response({"count": len(rows), "results": rows})
+        return page.get_paginated_response(results)
 
 
 class DispatchCreateView(APIView):
     permission_classes = [CanDispatch]
 
     def post(self, request):
-        order_id = request.data.get("crm_order_id")
-        location = request.data.get("location")
-        lines = request.data.get("items") or []
-        if location not in ("Delhi", "Mumbai"):
-            return Response({"detail": "Location must be Delhi or Mumbai."}, status=400)
-        if not isinstance(lines, list) or not lines:
-            return Response({"detail": "At least one item is required."}, status=400)
-
         with transaction.atomic():
             order = get_object_or_404(
-                CRMVerifiedOrder.objects.select_for_update().select_related("original_order__ss_user", "crm_user"),
-                pk=order_id, status="APPROVED", punched=True,
+                CRMVerifiedOrder.objects.select_for_update().select_related(
+                    "crm_user", "original_order__ss_user"
+                ), pk=request.data.get("crm_order_id"), status="APPROVED", punched=True
             )
-            ids = [line.get("crm_order_item_id") for line in lines]
-            if len(ids) != len(set(ids)):
-                return Response({"detail": "An item can appear only once in one dispatch."}, status=400)
-            items = {
-                item.pk: item
-                for item in CRMVerifiedOrderItem.objects.select_for_update()
-                .select_related("product")
-                .filter(pk__in=ids, crm_order=order, is_rejected=False)
-                .order_by("pk")
-            }
-            if len(items) != len(ids):
-                return Response({"detail": "Invalid item in this order."}, status=400)
-
-            clean = []
-            existing_totals = {
-                row["crm_order_item_id"]: int(row["total"] or 0)
-                for row in IMSDispatchItem.objects.filter(
-                    crm_order_item_id__in=ids
-                ).values("crm_order_item_id").annotate(total=Sum("quantity"))
-            }
-            sampling_product_ids = set(
-                IMSSamplingProduct.objects.filter(
-                    product_id__in=[obj.product_id for obj in items.values()],
-                    is_active=True,
-                ).values_list("product_id", flat=True)
-            )
-
+            lines = request.data.get("items") or []
+            if not isinstance(lines, list) or not lines:
+                return Response({"detail": "Select at least one product."}, status=400)
+            submitted_ids = [str(line.get("crm_order_item_id")) for line in lines]
+            if len(submitted_ids) != len(set(submitted_ids)):
+                return Response({"detail": "Duplicate product lines are not allowed in one dispatch."}, status=400)
+            dispatch_date = parse_date(str(request.data.get("dispatch_date") or "")) or timezone.localdate()
+            location = (request.data.get("location") or order.dispatch_location or "").strip()
+            now = timezone.now()
+            to_create, item_ids = [], []
             for line in lines:
                 try:
-                    item_id = int(line.get("crm_order_item_id"))
-                    quantity = int(line.get("quantity"))
+                    item_id, qty = int(line.get("crm_order_item_id")), int(line.get("quantity"))
                 except (TypeError, ValueError):
-                    return Response({"detail": "Select a valid item and whole dispatch quantity."}, status=400)
-                if quantity < 1 or str(quantity) != str(line.get("quantity")).strip():
-                    return Response({"detail": "Dispatch quantity must be a positive whole number."}, status=400)
-                item = items[item_id]
-                already_sent = existing_totals.get(item_id, 0)
-                remaining = max(int(item.quantity) - already_sent, 0)
-                if quantity > remaining:
-                    return Response({
-                        "detail": f"{item.product.product_name}: dispatch quantity {quantity} exceeds pending quantity {remaining}."
-                    }, status=400)
-                clean.append((item, quantity))
-
-            dispatch = IMSDispatch.objects.create(
-                dispatch_date=parse_date(request.data.get("dispatch_date") or "") or timezone.localdate(),
-                location=location, order=order, party_name=_party(order), created_by=request.user,
-            )
-            IMSDispatchItem.objects.bulk_create([
-                IMSDispatchItem(
-                    dispatch=dispatch, crm_order_item=item, product=item.product,
-                    quantity=quantity, sampling=item.product_id in sampling_product_ids,
+                    return Response({"detail": "Invalid item or quantity."}, status=400)
+                if qty <= 0:
+                    return Response({"detail": "Quantity must be a positive whole number."}, status=400)
+                item = get_object_or_404(
+                    CRMVerifiedOrderItem.objects.select_for_update().select_related("product"),
+                    pk=item_id, crm_order=order, is_rejected=False
                 )
-                for item, quantity in clean
-            ])
+                # Over-dispatch is intentionally allowed to match the Google Sheet process.
+                external_id = make_sheet_id(order, item, now)
+                to_create.append(FGTransaction(
+                    external_id=external_id,
+                    kind=FGTransaction.Kind.DISPATCH, transaction_date=dispatch_date,
+                    product=item.product, signed_quantity=-qty,
+                    party_name=party_for_order(order), location=location,
+                    crm_order=order, crm_order_item=item,
+                    source_timestamp=now, source=FGTransaction.Source.SOFTWARE,
+                    created_by=request.user,
+                ))
+                item_ids.append(item.pk)
+            created_rows = FGTransaction.objects.bulk_create(to_create, batch_size=BATCH_SIZE)
+            created_ids = [x.pk for x in created_rows]
+            sync_item_balance(item_ids)
 
-            for item, quantity in clean:
-                item.balance = max(
-                    int(item.quantity) - existing_totals.get(item.pk, 0) - quantity,
-                    0,
-                )
-            CRMVerifiedOrderItem.objects.bulk_update(
-                [item for item, _ in clean], ["balance"], batch_size=100
-            )
-
-            # bulk_create bypasses model signals, so keep the pending inbox in sync explicitly.
-            fully_dispatched_ids = [
-                item.pk for item, quantity in clean
-                if existing_totals.get(item.pk, 0) + quantity >= int(item.quantity)
-            ]
-            still_pending = [
-                item for item, quantity in clean
-                if existing_totals.get(item.pk, 0) + quantity < int(item.quantity)
-            ]
-            if fully_dispatched_ids:
-                DispatchInboxItem.objects.filter(
-                    crm_order_item_id__in=fully_dispatched_ids
-                ).delete()
-            if still_pending:
-                inbox, _ = DispatchInboxOrder.objects.get_or_create(crm_order=order)
-                existing_snapshot_ids = set(
-                    DispatchInboxItem.objects.filter(
-                        crm_order_item_id__in=[item.pk for item in still_pending]
-                    ).values_list("crm_order_item_id", flat=True)
-                )
-                DispatchInboxItem.objects.bulk_create([
-                    DispatchInboxItem(
-                        inbox_order=inbox, crm_order_item=item, product=item.product
-                    )
-                    for item in still_pending if item.pk not in existing_snapshot_ids
-                ], ignore_conflicts=True)
-
-        # Sheet write is intentionally after the DB transaction commits. The dispatch
-        # remains saved if Google Sheets is unavailable, and the failure is visible/retryable.
-        _write_dispatch_sheet(dispatch.pk)
-        dispatch.refresh_from_db()
-        return Response(
-            DispatchReadSerializer(dispatch).data,
-            status=status.HTTP_201_CREATED,
+        # Google Sheets is contacted after the database commit; failure never rolls back
+        # the saved transaction and is visible on the returned row.
+        append_transactions_to_sheet(
+            FGTransaction.objects.select_related("product").filter(pk__in=created_ids).order_by("id")
         )
+        refresh_inbox_orders_for_items(item_ids, rebuild_balances=False)
+        saved_rows = list(FGTransaction.objects.select_related("product").filter(pk__in=created_ids).order_by("id"))
+        sync_error = next((x.sheet_sync_error for x in saved_rows if x.sheet_sync_error), "")
+        return Response({
+            "created": len(saved_rows), "results": [row_data(x) for x in saved_rows],
+            "sheet_sync_error": sync_error,
+        }, status=201)
 
 
-class DispatchSheetRetryView(APIView):
-    permission_classes = [CanDispatch]
+class DispatchListView(APIView):
+    permission_classes = [IsFGIMSUser]
 
-    def post(self, request, pk):
-        dispatch = get_object_or_404(
-            IMSDispatch.objects.select_related("order__crm_user", "order__original_order__ss_user"),
-            pk=pk,
+    def get(self, request):
+        qs = FGTransaction.objects.select_related("product")
+        if not is_admin(request.user) and request.user.role == "CRM":
+            qs = qs.filter(
+                Q(kind__in=[FGTransaction.Kind.IN, FGTransaction.Kind.OUT])
+                | Q(kind=FGTransaction.Kind.DISPATCH, crm_order__crm_user=request.user)
+            )
+        p = request.query_params
+        if p.get("from_date"): qs = qs.filter(transaction_date__gte=p["from_date"])
+        if p.get("to_date"): qs = qs.filter(transaction_date__lte=p["to_date"])
+        page = Pagination()
+        rows = page.paginate_queryset(qs, request)
+        return page.get_paginated_response([row_data(x) for x in rows])
+
+
+class TransactionListCreateView(APIView):
+    permission_classes = [IsFGIMSUser]
+
+    def get(self, request):
+        qs = FGTransaction.objects.select_related("product").exclude(kind="DISPATCH")
+        p = request.query_params
+        if p.get("direction"): qs = qs.filter(kind=p["direction"].upper())
+        if p.get("from_date"): qs = qs.filter(transaction_date__gte=p["from_date"])
+        if p.get("to_date"): qs = qs.filter(transaction_date__lte=p["to_date"])
+        if p.get("search"):
+            t = p["search"].strip()
+            qs = qs.filter(Q(external_id__startswith=t) | Q(external_id__iexact=t) |
+                           Q(party_name__icontains=t) | Q(product__product_name__icontains=t))
+        page = Pagination()
+        rows = page.paginate_queryset(qs, request)
+        return page.get_paginated_response([row_data(x) for x in rows])
+
+    @transaction.atomic
+    def post(self, request):
+        kind = str(request.data.get("direction") or request.data.get("kind") or "").upper()
+        if kind not in ("IN", "OUT"):
+            return Response({"detail": "Direction must be IN or OUT."}, status=400)
+        party = str(request.data.get("received_from") or request.data.get("party_name") or "").strip()
+        lines = request.data.get("items") or [request.data]
+        if not party or not isinstance(lines, list) or not lines:
+            return Response({"detail": "Party and product lines are required."}, status=400)
+        tx_date = parse_date(str(request.data.get("transaction_date") or "")) or timezone.localdate()
+        now = timezone.now()
+        result = []
+        for line in lines:
+            try:
+                product = Product.objects.get(pk=line.get("product"))
+                qty = int(line.get("quantity"))
+            except (Product.DoesNotExist, TypeError, ValueError):
+                return Response({"detail": "Select a valid product and quantity."}, status=400)
+            if qty <= 0:
+                return Response({"detail": "Quantity must be a positive whole number."}, status=400)
+            signed = qty if kind == "IN" else -qty
+            obj = FGTransaction.objects.create(
+                external_id=make_inout_id(now + timedelta(microseconds=len(result))),
+                kind=kind, transaction_date=tx_date, product=product,
+                signed_quantity=signed, party_name=party,
+                source_timestamp=now, source=FGTransaction.Source.SOFTWARE,
+                created_by=request.user,
+            )
+            result.append(obj)
+        transaction.on_commit(lambda ids=[x.pk for x in result]: append_transactions_to_sheet(
+            FGTransaction.objects.select_related("product").filter(pk__in=ids).order_by("id")
+        ))
+        return Response([row_data(x) for x in result], status=201)
+
+
+def can_edit_transaction(user, obj):
+    """Only ADMIN and CRM may edit; CRM can edit their own dispatches and own IN/OUT rows."""
+    if is_admin(user):
+        return True
+    if getattr(user, "role", None) != "CRM":
+        return False
+    if obj.kind == FGTransaction.Kind.DISPATCH:
+        return bool(obj.crm_order_id and obj.crm_order.crm_user_id == user.pk)
+    return obj.created_by_id == user.pk
+
+
+class TransactionDetailView(APIView):
+    permission_classes = [IsFGIMSUser]
+
+    @transaction.atomic
+    def patch(self, request, pk):
+        obj = get_object_or_404(
+            FGTransaction.objects.select_for_update().select_related("crm_order"),
+            pk=pk
         )
-        if not is_admin(request.user) and dispatch.created_by_id != request.user.id:
-            return Response({"detail": "You cannot retry this dispatch sync."}, status=403)
-        _write_dispatch_sheet(dispatch.pk)
-        dispatch.refresh_from_db()
-        if dispatch.sheet_sync_error:
-            return Response({
-                "detail": "Dispatch is saved, but Google Sheets sync failed.",
-                "sheet_sync_error": dispatch.sheet_sync_error,
-            }, status=502)
-        return Response({"detail": "Google Sheets sync completed.", "sheet_synced_at": dispatch.sheet_synced_at})
-
-
-class DispatchListView(ListAPIView):
-    permission_classes=[IsFGIMSUser]
-    serializer_class=DispatchReadSerializer
-    pagination_class=FGIMSPagination
-    def get_queryset(self):
-        qs=IMSDispatch.objects.select_related('order__crm_user','order__original_order').prefetch_related('items__product','items__crm_order_item')
-        user=self.request.user
-        if not is_admin(user) and user.role=='CRM':
-            qs=qs.filter(order__original_order__assigned_crm=user)
-        p=self.request.query_params
-        if p.get('location'): qs=qs.filter(location=p['location'])
-        period = (p.get('period') or '').lower()
-        today = timezone.localdate()
-        if period == 'today':
-            qs = qs.filter(dispatch_date=today)
-        elif period == 'latest_day':
-            latest = qs.order_by('-dispatch_date').values_list('dispatch_date', flat=True).first()
-            if latest: qs = qs.filter(dispatch_date=latest)
-        elif period == 'yesterday':
-            qs = qs.filter(dispatch_date=today - timedelta(days=1))
-        elif period in ('last_7_days', 'last_week'):
-            qs = qs.filter(dispatch_date__range=(today - timedelta(days=6), today))
-        elif period in ('last_30_days', 'last_month'):
-            qs = qs.filter(dispatch_date__range=(today - timedelta(days=29), today))
-        elif period == 'custom':
-            if p.get('from_date'): qs=qs.filter(dispatch_date__gte=p['from_date'])
-            if p.get('to_date'): qs=qs.filter(dispatch_date__lte=p['to_date'])
-        elif not period:
-            if p.get('from_date'): qs=qs.filter(dispatch_date__gte=p['from_date'])
-            if p.get('to_date'): qs=qs.filter(dispatch_date__lte=p['to_date'])
-        if p.get('search'):
-            term=p['search'].strip()
-            search_filter=(Q(party_name__icontains=term) |
-                Q(order__original_order__order_id__icontains=term) |
-                Q(order__crm_user__name__icontains=term))
-            digits=''.join(ch for ch in term if ch.isdigit())
-            if digits and len(digits)<=12:
-                search_filter |= Q(order_id=int(digits))
-            qs=qs.filter(search_filter)
-        return qs
-
-
-class InOutProductsView(APIView):
-    permission_classes=[IsFGIMSUser]
-    def get(self,request):
-        qs=Product.objects.filter(is_active=True)
-        search=(request.query_params.get('search') or '').strip()
-        if search:
-            product_filter=Q(product_name__icontains=search)
-            if search.isdigit():
-                product_filter |= Q(product_id=int(search))
-            qs=qs.filter(product_filter)
-        qs=qs.order_by('product_name').values('product_id','product_name')
-        try:
-            limit=min(50,max(1,int(request.query_params.get('page_size',30))))
-        except (TypeError,ValueError):
-            limit=30
-        return Response({'results':list(qs[:limit])})
+        if not can_edit_transaction(request.user, obj):
+            return Response({"detail": "Only ADMIN or the owning CRM can edit this transaction."}, status=403)
+        if "quantity" in request.data:
+            try:
+                qty = int(request.data["quantity"])
+            except (TypeError, ValueError):
+                return Response({"detail": "Quantity must be a whole number."}, status=400)
+            if qty < 0:
+                return Response({"detail": "Quantity cannot be negative. Use 0 to neutralize an entry."}, status=400)
+            obj.signed_quantity = (-1 if obj.kind in ("DISPATCH", "OUT") else 1) * qty
+        if "transaction_date" in request.data:
+            parsed_date = parse_date(str(request.data["transaction_date"]))
+            if not parsed_date:
+                return Response({"detail": "Enter a valid transaction date."}, status=400)
+            obj.transaction_date = parsed_date
+        if "party_name" in request.data:
+            obj.party_name = str(request.data["party_name"]).strip()
+        obj.save()
+        if obj.kind == FGTransaction.Kind.DISPATCH and obj.crm_order_item_id:
+            sync_item_balance([obj.crm_order_item_id])
+            refresh_inbox_orders_for_items([obj.crm_order_item_id], rebuild_balances=False)
+        obj.refresh_from_db()
+        obj = FGTransaction.objects.select_related("product", "crm_order").get(pk=obj.pk)
+        return Response(row_data(obj))
 
 
 class ReceivedFromView(APIView):
-    permission_classes=[IsFGIMSUser]
-    def get(self,request): return Response(ReceivedFromSerializer(ReceivedFromOption.objects.filter(is_active=True),many=True).data)
-    def post(self,request):
-        s=ReceivedFromSerializer(data=request.data); s.is_valid(raise_exception=True)
-        obj,created=ReceivedFromOption.objects.get_or_create(name=s.validated_data['name'],defaults={'created_by':request.user})
-        return Response(ReceivedFromSerializer(obj).data,status=201 if created else 200)
-
-
-class InOutView(APIView):
-    permission_classes=[IsFGIMSUser]
-    def get(self,request):
-        qs=IMSInOutEntry.objects.select_related('product','received_from','created_by')
-        p=request.query_params
-        if p.get('direction'): qs=qs.filter(direction=p['direction'])
-        if p.get('from_date'): qs=qs.filter(transaction_date__gte=p['from_date'])
-        if p.get('to_date'): qs=qs.filter(transaction_date__lte=p['to_date'])
-        if p.get('search'):
-            qs=qs.filter(Q(product__product_name__icontains=p['search']) | Q(received_from__name__icontains=p['search']))
-        try:
-            page=max(1,int(p.get('page',1)))
-            page_size=min(100,max(1,int(p.get('page_size',50))))
-        except (TypeError,ValueError):
-            return Response({'detail':'Invalid page or page_size.'},status=400)
-        total=qs.count()
-        rows=qs[(page-1)*page_size:page*page_size]
-        return Response({'count':total,'page':page,'page_size':page_size,
-            'results':InOutSerializer(rows,many=True).data,
-            'has_next':page*page_size<total,'has_previous':page>1})
-    @transaction.atomic
-    def post(self,request):
-        rows=request.data.get('items') or [request.data]
-        if not isinstance(rows,list) or not rows:
-            return Response({'detail':'Add at least one product line.'},status=400)
-        direction=request.data.get('direction')
-        if direction not in ('IN','OUT'): return Response({'detail':'Direction must be IN or OUT.'},status=400)
-        name=(request.data.get('received_from') or '').strip()
-        if not name: return Response({'detail':'Received from is required.'},status=400)
-        source,_=ReceivedFromOption.objects.get_or_create(name=name,defaults={'created_by':request.user})
-        created=[]
-        tx_date=parse_date(request.data.get('transaction_date') or '') or timezone.localdate()
-        for line in rows:
-            try: product=Product.objects.get(pk=line.get('product'))
-            except (Product.DoesNotExist,TypeError,ValueError): return Response({'detail':'Select a valid product.'},status=400)
-            try: qty=int(line.get('quantity'))
-            except (TypeError,ValueError): qty=0
-            if qty<1 or str(qty)!=str(line.get('quantity')).strip(): return Response({'detail':'Quantity must be a positive whole number.'},status=400)
-            created.append(IMSInOutEntry.objects.create(product=product,direction=direction,quantity=qty,
-                transaction_date=tx_date,received_from=source,remarks=request.data.get('remarks',''),created_by=request.user))
-        # Write only after the local transaction commits; a Sheets outage never rolls back entries.
-        entry_ids=[x.pk for x in created]
-        transaction.on_commit(lambda ids=entry_ids: _write_inout_sheet(ids))
-        return Response(InOutSerializer(created,many=True).data,status=201)
-
-
-class NotInStockView(APIView):
-    """Outstanding item lines dated by the latest dispatch entry, never by order date.
-
-    An order item is eligible only after at least one dispatch entry exists. The
-    remaining balance is attributed to the latest dispatch date for that item.
-    """
     permission_classes = [IsFGIMSUser]
-
     def get(self, request):
-        today = timezone.localdate()
-        period = (request.query_params.get("period") or "latest_day").lower()
-        start = parse_date(request.query_params.get("from_date") or "")
-        end = parse_date(request.query_params.get("to_date") or "")
+        return Response(list(ReceivedFromOption.objects.filter(is_active=True).values("id", "name")))
 
-        if period == "today":
-            start = end = today
-        elif period == "latest_day":
-            start = end = None
-        elif period == "yesterday":
-            start = end = today - timedelta(days=1)
-        elif period in ("last_7_days", "last_week"):
-            start, end = today - timedelta(days=6), today
-        elif period in ("last_30_days", "last_month"):
-            start, end = today - timedelta(days=29), today
-        elif period in ("last_90_days", "last_3_months"):
-            start, end = today - timedelta(days=89), today
-        elif period == "all":
-            start = end = None
-
-        dispatched_totals = (
-            IMSDispatchItem.objects.filter(crm_order_item_id=OuterRef("crm_order_item_id"))
-            .order_by().values("crm_order_item_id")
-            .annotate(total=Sum("quantity")).values("total")[:1]
-        )
-        latest_dispatch_date = (
-            IMSDispatchItem.objects.filter(crm_order_item_id=OuterRef("crm_order_item_id"))
-            .order_by("-dispatch__dispatch_date", "-dispatch_id")
-            .values("dispatch__dispatch_date")[:1]
-        )
-
-        qs = DispatchInboxItem.objects.select_related(
-            "inbox_order__crm_order__original_order__ss_user",
-            "inbox_order__crm_order__crm_user", "crm_order_item__product", "product",
-        ).filter(
-            inbox_order__crm_order__status="APPROVED",
-            inbox_order__crm_order__punched=True,
-            crm_order_item__is_rejected=False,
-        ).annotate(
-            dispatched_quantity=Coalesce(Subquery(dispatched_totals, output_field=IntegerField()), Value(0), output_field=IntegerField()),
-            dispatch_date=Subquery(latest_dispatch_date),
-        ).annotate(
-            remaining_quantity=ExpressionWrapper(F("crm_order_item__quantity") - F("dispatched_quantity"), output_field=IntegerField())
-        ).filter(remaining_quantity__gt=0, dispatch_date__isnull=False)
-
-        user = request.user
-        if not is_admin(user):
-            qs = qs.filter(inbox_order__crm_order__original_order__assigned_crm=user)
-
-        # Latest Day is the latest date on which an outstanding balance was
-        # generated/updated by a dispatch entry.
-        if period == "latest_day":
-            latest_day = qs.order_by("-dispatch_date").values_list("dispatch_date", flat=True).first()
-            start = end = latest_day or today
-
-        if start:
-            qs = qs.filter(dispatch_date__gte=start)
-        if end:
-            qs = qs.filter(dispatch_date__lte=end)
-
-        search = (request.query_params.get("search") or "").strip()
-        if search:
-            search_filter = (
-                Q(inbox_order__crm_order__original_order__order_id__icontains=search)
-                | Q(inbox_order__crm_order__original_order__ss_user__party_name__icontains=search)
-                | Q(inbox_order__crm_order__original_order__ss_user__name__icontains=search)
-                | Q(inbox_order__crm_order__crm_user__name__icontains=search)
-                | Q(product__product_name__icontains=search)
-            )
-            digits = "".join(ch for ch in search if ch.isdigit())
-            if digits and len(digits) <= 12:
-                number = int(digits)
-                search_filter |= Q(inbox_order__crm_order_id=number) | Q(inbox_order__crm_order__original_order__ss_user_id=number) | Q(product_id=number) | Q(crm_order_item_id=number)
-            qs = qs.filter(search_filter)
-
-        summary = qs.aggregate(
-            pending_quantity=Coalesce(Sum("remaining_quantity"), Value(0), output_field=IntegerField()),
-            pending_lines=Count("id"), pending_orders=Count("inbox_order__crm_order_id", distinct=True),
-            pending_parties=Count("inbox_order__crm_order__original_order__ss_user_id", distinct=True),
-        )
-        product_rows = list(qs.values("product__product_name").annotate(
-            pending_quantity=Coalesce(Sum("remaining_quantity"), Value(0), output_field=IntegerField()), pending_lines=Count("id")
-        ).order_by("-pending_quantity")[:10])
-        trend_rows = list(qs.values("dispatch_date").annotate(
-            pending_quantity=Coalesce(Sum("remaining_quantity"), Value(0), output_field=IntegerField()), pending_lines=Count("id")
-        ).order_by("dispatch_date")[:180])
-        crm_rows = list(qs.values("inbox_order__crm_order__crm_user__name").annotate(
-            pending_quantity=Coalesce(Sum("remaining_quantity"), Value(0), output_field=IntegerField()),
-            pending_orders=Count("inbox_order__crm_order_id", distinct=True),
-        ).order_by("-pending_quantity")[:10])
-
-        try:
-            page = max(1, int(request.query_params.get("page", 1)))
-            page_size = min(100, max(1, int(request.query_params.get("page_size", 50))))
-        except (TypeError, ValueError):
-            return Response({"detail": "Invalid page or page_size."}, status=400)
-
-        total = qs.count()
-        page_items = qs.select_related(
-            "inbox_order__crm_order__original_order__ss_user", "inbox_order__crm_order__crm_user",
-            "crm_order_item__product",
-        ).order_by("-dispatch_date", "-inbox_order__crm_order_id", "id")[(page - 1) * page_size:page * page_size]
-        results = []
-        for line in page_items:
-            order = line.inbox_order.crm_order
-            party = order.original_order.ss_user
-            item = line.crm_order_item
-            results.append({
-                "id": line.pk, "crm_order_id": order.pk, "crm_order_code": order_number(order),
-                "source_order_id": order.original_order.order_id, "party_name": _party(order), "party_id": party.pk,
-                "crm_user_name": order.crm_user.name or order.crm_user.user_id,
-                "product_id": item.product_id, "product_name": item.product.product_name,
-                "original_quantity": int(item.quantity), "dispatched_quantity": int(line.dispatched_quantity or 0),
-                "remaining_quantity": int(line.remaining_quantity or 0), "dispatch_date": line.dispatch_date,
-                "verified_at": order.verified_at, "remarks": order.remarks or "",
-            })
-
-        return Response({
-            "count": total, "page": page, "page_size": page_size, "summary": summary,
-            "products": product_rows,
-            "trend": [{"date": row["dispatch_date"], "pending_quantity": int(row["pending_quantity"] or 0), "pending_lines": int(row["pending_lines"] or 0)} for row in trend_rows],
-            "crms": crm_rows, "results": results, "has_next": page * page_size < total,
-            "has_previous": page > 1, "period": period,
-        })
+    def post(self, request):
+        name = str(request.data.get("name") or "").strip()
+        if not name:
+            return Response({"detail": "Name is required."}, status=400)
+        obj, _ = ReceivedFromOption.objects.get_or_create(name=name, defaults={"created_by": request.user})
+        return Response({"id": obj.id, "name": obj.name}, status=201)
 
 
 class SamplingProductListCreateView(APIView):
-    permission_classes=[IsFGIMSUser]
-    def get(self,request): return Response(SamplingProductSerializer(IMSSamplingProduct.objects.select_related('product'),many=True).data)
-    def post(self,request):
-        if not is_admin(request.user): return Response({'detail':'Only ADMIN can manage sampling products.'},status=403)
-        product=get_object_or_404(Product,pk=request.data.get('product'))
-        obj,_=IMSSamplingProduct.objects.update_or_create(product=product,defaults={'is_active':bool(request.data.get('is_active',True)),'added_by':request.user})
-        return Response(SamplingProductSerializer(obj).data,status=201)
+    permission_classes = [IsFGIMSUser]
+    def get(self, request):
+        return Response([{"id": x.id, "product": x.product_id, "product_name": x.product.product_name, "is_active": x.is_active}
+                         for x in IMSSamplingProduct.objects.select_related("product").order_by("product__product_name")])
+    def post(self, request):
+        if not is_admin(request.user): return Response({"detail": "Only ADMIN can manage sampling products."}, status=403)
+        product = get_object_or_404(Product, pk=request.data.get("product"))
+        obj, _ = IMSSamplingProduct.objects.update_or_create(
+            product=product, defaults={"is_active": bool(request.data.get("is_active", True)), "added_by": request.user}
+        )
+        return Response({"id": obj.id, "product": product.pk, "product_name": product.product_name, "is_active": obj.is_active}, status=201)
 
 
-# @api_view(['GET'])
-# @permission_classes([CanViewSamplingReport])
-# def sampling_report(request):
-#     products_qs=IMSSamplingProduct.objects.filter(is_active=True).values('product_id','product__product_name').order_by('product__product_name')
-#     parties_qs=SSOrder.objects.order_by().values('ss_user_id','ss_user__party_name','ss_user__name','ss_user__user_id').distinct()
-#     if not is_admin(request.user):
-#         parties_qs=parties_qs.filter(assigned_crm=request.user)
-#     search=(request.query_params.get('search') or '').strip()
-#     if search:
-#         parties_qs=parties_qs.filter(Q(ss_user__party_name__icontains=search)|Q(ss_user__name__icontains=search)|Q(ss_user__user_id__icontains=search))
-#     product_search=(request.query_params.get('product_search') or '').strip()
-#     if product_search: products_qs=products_qs.filter(product__product_name__icontains=product_search)
-#     if request.query_params.get('product'): products_qs=products_qs.filter(product_id=request.query_params['product'])
-#     parties=list(parties_qs.order_by('ss_user__party_name','ss_user_id'))
-#     products=list(products_qs)
-#     party_ids=[x['ss_user_id'] for x in parties]
-#     product_ids=[x['product_id'] for x in products]
-#     sent_pairs=set()
-#     if party_ids and product_ids:
-#         sent_pairs=set(IMSDispatchItem.objects.filter(dispatch__order__original_order__ss_user_id__in=party_ids,product_id__in=product_ids).values_list('dispatch__order__original_order__ss_user_id','product_id').distinct())
-#         name_to_ids={}
-#         for party in parties:
-#             name=(party['ss_user__party_name'] or party['ss_user__name'] or party['ss_user__user_id'] or '').strip()
-#             if name: name_to_ids.setdefault(name.casefold(),set()).add(party['ss_user_id'])
-#         names=[p['ss_user__party_name'] or p['ss_user__name'] or p['ss_user__user_id'] for p in parties]
-#         out_rows=IMSInOutEntry.objects.filter(direction='OUT',product_id__in=product_ids,received_from__name__in=names).values_list('product_id','received_from__name').distinct()
-#         for product_id,name in out_rows:
-#             for party_id in name_to_ids.get((name or '').strip().casefold(),set()): sent_pairs.add((party_id,product_id))
-#     total_pending=max(len(parties)*len(products)-len(sent_pairs),0)
-#     try:
-#         page_no=max(1,int(request.query_params.get('page',1)))
-#         page_size=min(200,max(1,int(request.query_params.get('page_size',50))))
-#     except (TypeError,ValueError): return Response({'detail':'Invalid page or page_size.'},status=400)
-#     offset=(page_no-1)*page_size
-#     results=[]; pending_index=0
-#     for party in parties:
-#         for product in products:
-#             if (party['ss_user_id'],product['product_id']) in sent_pairs: continue
-#             if offset <= pending_index < offset+page_size:
-#                 results.append({'party_id':party['ss_user_id'],'party_name':party['ss_user__party_name'] or party['ss_user__name'] or party['ss_user__user_id'],
-#                     'product_id':product['product_id'],'product_name':product['product__product_name'],'dispatched_quantity':0,'status':'PENDING'})
-#             pending_index+=1
-#             if pending_index>=offset+page_size: break
-#         if pending_index>=offset+page_size: break
-#     return Response({'count':total_pending,'page':page_no,'page_size':page_size,'results':results,
-#                      'has_next':offset+page_size<total_pending,'has_previous':page_no>1})
+class SamplingRecalculateView(APIView):
+    permission_classes = [CanViewSamplingReport]
+    def post(self, request):
+        # This is deliberately explicit: expensive party/product aggregation never runs on page load.
+        configs = list(IMSSamplingProduct.objects.filter(is_active=True).select_related("product"))
+        if not configs:
+            IMSSamplingResult.objects.all().delete()
+            return Response({"updated": 0})
+        party_names = list(SSOrder.objects.values_list("ss_user__party_name", "ss_user__name", "ss_user__user_id").distinct())
+        parties = {}
+        for a, b, c in party_names:
+            name = (a or b or c or "").strip()
+            if name: parties[name.casefold()] = name
+        sampled_rows = FGTransaction.objects.filter(
+            kind="DISPATCH", product_id__in=[x.product_id for x in configs]
+        ).exclude(party_name="").values("party_name", "product_id").annotate(
+            total=Sum("signed_quantity")
+        )
+        sampled = {
+            (str(row["party_name"]).strip().casefold(), row["product_id"]): abs(int(row["total"] or 0))
+            for row in sampled_rows
+        }
+        for party in FGTransaction.objects.filter(kind="DISPATCH").exclude(party_name="").values_list("party_name", flat=True).distinct():
+            name = str(party).strip()
+            if name:
+                parties.setdefault(name.casefold(), name)
+        with transaction.atomic():
+            IMSSamplingResult.objects.all().delete()
+            batch = []
+            for key, name in parties.items():
+                for cfg in configs:
+                    sampled_qty = sampled.get((key, cfg.product_id), 0)
+                    batch.append(IMSSamplingResult(
+                        party_key=key, party_name=name, product_id=cfg.product_id,
+                        is_sampled=sampled_qty > 0, sampled_quantity=sampled_qty
+                    ))
+                    if len(batch) >= BATCH_SIZE:
+                        IMSSamplingResult.objects.bulk_create(batch, batch_size=BATCH_SIZE)
+                        batch = []
+            if batch: IMSSamplingResult.objects.bulk_create(batch, batch_size=BATCH_SIZE)
+        return Response({"updated": IMSSamplingResult.objects.count(), "calculated_at": timezone.now()})
 
 
-@api_view(['GET'])
-@permission_classes([CanViewSamplingReport])
-def sampling_report(request):
-    """Return sampling completion facts only; party/product master data stays in frontend caches."""
-    active_product_ids = list(
-        IMSSamplingProduct.objects.filter(is_active=True).values_list('product_id', flat=True)
+class SamplingReportView(APIView):
+    permission_classes = [CanViewSamplingReport]
+    def get(self, request):
+        qs = IMSSamplingResult.objects.select_related("product").order_by("party_name", "product__product_name")
+        term = (request.query_params.get("search") or "").strip()
+        if term: qs = qs.filter(Q(party_name__icontains=term) | Q(product__product_name__icontains=term))
+        page = Pagination()
+        rows = page.paginate_queryset(qs, request)
+        return page.get_paginated_response([{
+            "party_name": x.party_name, "product_id": x.product_id,
+            "product_name": x.product.product_name, "status": "DONE" if x.is_sampled else "PENDING",
+            "is_sampled": x.is_sampled, "sampled_quantity": x.sampled_quantity,
+            "last_calculated_at": x.last_calculated_at,
+        } for x in rows])
+
+
+class LegacyDispatchImportView(APIView):
+    """
+    Stream-import the Main FG workbook.
+
+    Expected columns: Date, Item Name, Stock, ID, Party.
+    Dispatch and OUT quantities are stored negative; IN is stored positive.
+    External ID is the upsert key, so retrying a partially completed large file is safe.
+    """
+    permission_classes = [IsFGIMSAdmin]
+    parser_classes = [MultiPartParser, FormParser]
+
+    HEADER_ALIASES = {
+        "date": {"date", "transactiondate", "dispatchdate"},
+        "product": {"item", "itemname", "product", "productname", "fgname"},
+        "quantity": {"stock", "quantity", "qty", "signedquantity"},
+        "external_id": {"id", "externalid", "transactionid", "rowid"},
+        "party": {"party", "partyname", "receivedfrom", "receivedfromlocation"},
+    }
+
+    @staticmethod
+    def _header_key(value):
+        return re.sub(r"[^a-z0-9]", "", str(value or "").strip().casefold())
+
+    @classmethod
+    def _header_map(cls, row):
+        normalized = [cls._header_key(value) for value in (row or [])]
+        mapping = {}
+        for field, aliases in cls.HEADER_ALIASES.items():
+            for index, value in enumerate(normalized):
+                if value in aliases:
+                    mapping[field] = index
+                    break
+        return mapping
+
+    @staticmethod
+    def _cell(row, index, default=None):
+        if index is None or index >= len(row):
+            return default
+        return row[index]
+
+    @staticmethod
+    def _dispatch_refs(external_id):
+        parts = str(external_id).strip().split("@")
+        if len(parts) != 3 or not all(parts):
+            raise ValueError("Dispatch ID must contain Order@Item@ExcelDateTime.")
+        # Different legacy systems may use different prefixes, and some
+        # dispatch IDs may not map to CRM database IDs at all. Extract numeric
+        # suffixes when present; the transaction itself is still importable.
+        order_match = re.match(r"^(.*?)(\d+)$", parts[0], re.I)
+        item_match = re.match(r"^(.*?)(\d+)$", parts[1], re.I)
+        order_id = int(order_match.group(2)) if order_match else None
+        item_id = int(item_match.group(2)) if item_match else None
+        return order_id, item_id, parts[2]
+
+    def post(self, request):
+        try:
+            upload = (
+                request.FILES.get("file")
+                or request.FILES.get("excel_file")
+                or request.FILES.get("upload")
+            )
+            if upload is None:
+                return Response({
+                    "detail": "No Excel file was received. Send the workbook in multipart field 'file'.",
+                    "received_file_fields": list(request.FILES.keys()),
+                }, status=400)
+
+            filename = str(getattr(upload, "name", "") or "").lower()
+            if filename and not filename.endswith((".xlsx", ".xlsm")):
+                return Response({
+                    "detail": "Unsupported file type. Save the workbook as .xlsx or .xlsm and upload again."
+                }, status=400)
+            if not getattr(upload, "size", 0):
+                return Response({"detail": "The uploaded Excel file is empty."}, status=400)
+
+            try:
+                workbook = load_workbook(upload, read_only=True, data_only=True)
+            except Exception as exc:
+                return Response({
+                    "detail": "Could not open this Excel workbook. Open it in Excel and save it as .xlsx before uploading.",
+                    "reason": str(exc)[:300],
+                }, status=400)
+
+            stats = {
+                "created": 0, "updated": 0, "unchanged": 0,
+                "skipped": 0, "processed": 0, "errors": [],
+            }
+            touched_count = 0
+            try:
+                required_headers = {"date", "product", "quantity", "external_id"}
+                selected_sheet = None
+                selected_header = None
+                selected_header_row = 1
+                partial_header = None
+
+                # The workbook may have an Instructions tab selected when saved.
+                # Find the actual Main FG data tab by its column headings.
+                for candidate_sheet in workbook.worksheets:
+                    candidate_iterator = candidate_sheet.iter_rows(values_only=True)
+                    for candidate_row_number, candidate in enumerate(candidate_iterator, 1):
+                        if not candidate or not any(value not in (None, "") for value in candidate):
+                            continue
+                        candidate_map = self._header_map(candidate)
+                        if required_headers.issubset(candidate_map):
+                            selected_sheet = candidate_sheet
+                            selected_header = candidate
+                            selected_header_row = candidate_row_number
+                            break
+                        if partial_header is None and set(candidate_map) & required_headers:
+                            partial_header = (candidate_sheet, candidate, candidate_row_number)
+                        break
+                    if selected_sheet is not None:
+                        break
+
+                if selected_sheet is not None:
+                    worksheet = selected_sheet
+                    first_nonempty = selected_header
+                    first_nonempty_row_number = selected_header_row
+                    iterator = worksheet.iter_rows(values_only=True)
+                    for _ in range(first_nonempty_row_number):
+                        next(iterator, None)
+                    header_map = self._header_map(first_nonempty)
+                elif partial_header is not None:
+                    worksheet, first_nonempty, first_nonempty_row_number = partial_header
+                    iterator = worksheet.iter_rows(values_only=True)
+                    for _ in range(first_nonempty_row_number):
+                        next(iterator, None)
+                    header_map = self._header_map(first_nonempty)
+                else:
+                    worksheet = workbook.active
+                    iterator = worksheet.iter_rows(values_only=True)
+                    first_nonempty = None
+                    first_nonempty_row_number = 1
+                    for candidate_row_number, candidate in enumerate(iterator, 1):
+                        if candidate and any(value not in (None, "") for value in candidate):
+                            first_nonempty = candidate
+                            first_nonempty_row_number = candidate_row_number
+                            break
+                    if first_nonempty is None:
+                        return Response(stats, status=200)
+                    header_map = self._header_map(first_nonempty)
+                    iterator = worksheet.iter_rows(values_only=True)
+                    for _ in range(first_nonempty_row_number):
+                        next(iterator, None)
+
+                has_header = required_headers.issubset(header_map)
+                header_like = bool(set(header_map) & {"date", "product", "quantity", "external_id"})
+                if header_like and not has_header:
+                    missing = sorted(required_headers - set(header_map))
+                    return Response({
+                        "detail": "Excel header is incomplete. Required columns: Date, Item Name, Stock, ID. Missing: " + ", ".join(missing)
+                    }, status=400)
+                if has_header:
+                    indexes = {
+                        "date": header_map["date"],
+                        "product": header_map["product"],
+                        "quantity": header_map["quantity"],
+                        "external_id": header_map["external_id"],
+                        "party": header_map.get("party"),
+                    }
+                    data_rows = iterator
+                    first_data_row_number = first_nonempty_row_number + 1
+                else:
+                    # Headerless exports retain the agreed five-column order.
+                    indexes = {
+                        "date": 0, "product": 1, "quantity": 2,
+                        "external_id": 3, "party": 4,
+                    }
+                    data_rows = chain([first_nonempty], iterator)
+                    first_data_row_number = first_nonempty_row_number
+
+                products = Product.objects.only(Product._meta.pk.name,"product_name",).iterator(chunk_size=3000)
+                product_by_name, product_by_id = {}, {}
+                for product in products:
+                    name = str(product.product_name or "").strip().casefold()
+                    if name:
+                        product_by_name.setdefault(name, product)
+                    product_by_id[str(product.pk)] = product
+
+                batch = []
+
+                def add_error(row_number, message):
+                    stats["skipped"] += 1
+                    if len(stats["errors"]) < 100:
+                        stats["errors"].append({"row": row_number, "error": str(message)[:300]})
+
+                def process_batch(rows):
+                    nonlocal touched_count
+                    if not rows:
+                        return
+                    # If an ID repeats in one workbook batch, the last row is authoritative.
+                    deduped = {}
+                    for parsed in rows:
+                        deduped[parsed["external_id"]] = parsed
+                    stats["unchanged"] += len(rows) - len(deduped)
+                    parsed_rows = list(deduped.values())
+
+                    order_ids = {
+                        row["order_id"] for row in parsed_rows
+                        if row["kind"] == FGTransaction.Kind.DISPATCH
+                    }
+                    item_ids = {
+                        row["item_id"] for row in parsed_rows
+                        if row["kind"] == FGTransaction.Kind.DISPATCH
+                    }
+                    order_map = {
+                        obj.pk: obj for obj in CRMVerifiedOrder.objects.filter(pk__in=order_ids)
+                    }
+                    item_map = {
+                        obj.pk: obj
+                        for obj in CRMVerifiedOrderItem.objects.only(
+                            CRMVerifiedOrderItem._meta.pk.name,
+                            "crm_order_id",
+                            "product_id",
+                        ).filter(pk__in=item_ids)
+                    }
+
+                    valid_rows = []
+                    touched_batch = set()
+                    for parsed in parsed_rows:
+                        # A dispatch can originate from the legacy SS/Google Sheet flow and
+                        # may have no matching CRMVerifiedOrder / CRMVerifiedOrderItem.
+                        # Keep the transaction for reporting; link it only when both refs
+                        # resolve consistently and the product matches.
+                        parsed["crm_order_id"] = None
+                        parsed["crm_order_item_id"] = None
+                        if parsed["kind"] == FGTransaction.Kind.DISPATCH:
+                            order = order_map.get(parsed["order_id"])
+                            item = item_map.get(parsed["item_id"])
+                            if (
+                                order and item
+                                and item.crm_order_id == order.pk
+                                and item.product_id == parsed["product"].pk
+                            ):
+                                parsed["crm_order_id"] = order.pk
+                                parsed["crm_order_item_id"] = item.pk
+                                touched_batch.add(item.pk)
+                        valid_rows.append(parsed)
+
+                    if not valid_rows:
+                        return
+
+                    external_ids = [row["external_id"] for row in valid_rows]
+                    existing_map = {
+                        obj.external_id: obj
+                        for obj in FGTransaction.objects.filter(external_id__in=external_ids)
+                    }
+                    to_create, to_update = [], []
+                    update_fields = [
+                        "kind", "transaction_date", "product", "signed_quantity",
+                        "party_name", "crm_order", "crm_order_item",
+                        "source_timestamp", "source", "updated_at",
+                    ]
+                    now = timezone.now()
+
+                    for parsed in valid_rows:
+                        defaults = {
+                            "kind": parsed["kind"],
+                            "transaction_date": parsed["date"],
+                            "product_id": parsed["product"].pk,
+                            "signed_quantity": parsed["signed"],
+                            "party_name": parsed["party"],
+                            "crm_order_id": parsed["crm_order_id"],
+                            "crm_order_item_id": parsed["crm_order_item_id"],
+                            "source_timestamp": parsed["source_timestamp"],
+                            "source": parsed["source"],
+                        }
+                        old = existing_map.get(parsed["external_id"])
+                        if old is None:
+                            to_create.append(FGTransaction(
+                                external_id=parsed["external_id"],
+                                kind=parsed["kind"],
+                                transaction_date=parsed["date"],
+                                product=parsed["product"],
+                                signed_quantity=parsed["signed"],
+                                party_name=parsed["party"],
+                                crm_order_id=parsed["crm_order_id"],
+                                crm_order_item_id=parsed["crm_order_item_id"],
+                                source_timestamp=parsed["source_timestamp"],
+                                source=parsed["source"],
+                            ))
+                            stats["created"] += 1
+                        else:
+                            if old.crm_order_item_id:
+                                touched_batch.add(old.crm_order_item_id)
+                            changed = (
+                                old.kind != defaults["kind"]
+                                or old.transaction_date != defaults["transaction_date"]
+                                or old.product_id != defaults["product_id"]
+                                or old.signed_quantity != defaults["signed_quantity"]
+                                or old.party_name != defaults["party_name"]
+                                or old.crm_order_id != defaults["crm_order_id"]
+                                or old.crm_order_item_id != defaults["crm_order_item_id"]
+                                or old.source_timestamp != defaults["source_timestamp"]
+                                or old.source != defaults["source"]
+                            )
+                            if changed:
+                                for field, value in defaults.items():
+                                    setattr(old, field, value)
+                                old.updated_at = now
+                                to_update.append(old)
+                                stats["updated"] += 1
+                            else:
+                                stats["unchanged"] += 1
+
+                    with transaction.atomic():
+                        if to_create:
+                            FGTransaction.objects.bulk_create(
+                                to_create, ignore_conflicts=True, batch_size=BATCH_SIZE
+                            )
+                        if to_update:
+                            FGTransaction.objects.bulk_update(
+                                to_update, update_fields, batch_size=BATCH_SIZE
+                            )
+
+                    if touched_batch:
+                        refresh_inbox_orders_for_items(touched_batch, rebuild_balances=True)
+                        touched_count += len(touched_batch)
+
+                for row_number, row in enumerate(data_rows, first_data_row_number):
+                    if not row or not any(value not in (None, "") for value in row):
+                        continue
+                    try:
+                        raw_date = self._cell(row, indexes["date"])
+                        raw_product = self._cell(row, indexes["product"])
+                        raw_quantity = self._cell(row, indexes["quantity"])
+                        raw_external_id = self._cell(row, indexes["external_id"])
+                        raw_party = self._cell(row, indexes["party"], "")
+                        parsed_date = parse_import_date(raw_date)
+                        product_code = str(raw_product or "").strip()
+                        if isinstance(raw_product, (int, float, Decimal)):
+                            numeric_product_id = Decimal(str(raw_product))
+                            if numeric_product_id == numeric_product_id.to_integral_value():
+                                product_code = str(int(numeric_product_id))
+                        signed_quantity = parse_import_quantity(raw_quantity)
+                        if signed_quantity == 0:
+                            raise ValueError("Quantity cannot be zero.")
+                        external_id = str(raw_external_id or "").strip()
+                        party_name = str(raw_party or "").strip()
+
+                        if not parsed_date:
+                            raise ValueError("Invalid or blank transaction date.")
+                        if not product_code:
+                            raise ValueError("Product / Item Name is blank.")
+                        if not external_id:
+                            raise ValueError("External ID is blank.")
+                        if len(external_id) > 190:
+                            raise ValueError("External ID exceeds 190 characters.")
+
+                        product = (
+                            product_by_name.get(product_code.casefold())
+                            or product_by_id.get(product_code)
+                        )
+                        if product is None:
+                            raise ValueError(f"Product not found: {product_code}")
+
+                        order_id = item_id = None
+                        source_timestamp = None
+                        if external_id.startswith("@"):
+                            inout_parts = external_id.split("@")
+                            if len(inout_parts) != 2 or not inout_parts[1]:
+                                raise ValueError("IN/OUT ID must have the format @ExcelDateTime.")
+                            kind = (
+                                FGTransaction.Kind.IN if signed_quantity > 0
+                                else FGTransaction.Kind.OUT
+                            )
+                            signed_quantity = abs(signed_quantity) if kind == FGTransaction.Kind.IN else -abs(signed_quantity)
+                            source = FGTransaction.Source.GOOGLE_SHEET
+                            try:
+                                source_timestamp = timezone.make_aware(
+                                    from_excel(float(Decimal(inout_parts[1]))),
+                                    timezone.get_current_timezone()
+                                )
+                            except Exception:
+                                source_timestamp = None
+                        elif "@" in external_id:
+                            kind = FGTransaction.Kind.DISPATCH
+                            order_id, item_id, serial = self._dispatch_refs(external_id)
+                            source = (
+                                FGTransaction.Source.SOFTWARE
+                                if "-AP" in external_id.split("@", 1)[0].upper()
+                                else FGTransaction.Source.GOOGLE_SHEET
+                            )
+                            try:
+                                source_timestamp = timezone.make_aware(
+                                    from_excel(float(Decimal(serial))),
+                                    timezone.get_current_timezone()
+                                )
+                            except Exception:
+                                source_timestamp = None
+                            signed_quantity = -abs(signed_quantity)
+                        else:
+                            raise ValueError("ID must start with @ for IN/OUT or contain Order@Item@Date for Dispatch.")
+
+                        batch.append({
+                            "row": row_number, "date": parsed_date,
+                            "product": product, "signed": signed_quantity,
+                            "external_id": external_id, "party": party_name,
+                            "kind": kind, "order_id": order_id, "item_id": item_id,
+                            "source_timestamp": source_timestamp, "source": source,
+                        })
+                        stats["processed"] += 1
+                        if len(batch) >= BATCH_SIZE:
+                            process_batch(batch)
+                            batch.clear()
+                    except Exception as exc:
+                        add_error(row_number, exc)
+
+                if batch:
+                    process_batch(batch)
+
+                return Response({
+                    **stats,
+                    "touched_items": touched_count,
+                }, status=200)
+            finally:
+                workbook.close()
+
+        except ParseError as exc:
+            logger.warning("FG IMS multipart upload parse failed: %s", exc)
+            return Response({
+                "detail": "The Excel upload request could not be read as multipart form data. Please retry the upload.",
+                "reason": str(exc)[:300],
+            }, status=400)
+        except Exception as exc:
+            logger.exception("FG IMS Excel import failed")
+            return Response({
+                "detail": "Excel import stopped because the server could not process a batch.",
+                "reason": str(exc)[:500],
+            }, status=500)
+
+
+def refresh_all_crm_balances():
+    """Rebuild CRM balances using software-origin dispatches only.
+
+    Legacy Google Sheet rows remain in FGTransaction for reports but are not
+    subtracted again because historic balances may already include them.
+    """
+    last_pk = 0
+    processed = 0
+    while True:
+        items = list(
+            CRMVerifiedOrderItem.objects.filter(pk__gt=last_pk)
+            .order_by("pk")
+            .only(CRMVerifiedOrderItem._meta.pk.name, "quantity", "crm_order_id")[:BATCH_SIZE]
+        )
+        if not items:
+            break
+        ids = [item.pk for item in items]
+        totals = dict(
+            FGTransaction.objects.filter(
+                kind=FGTransaction.Kind.DISPATCH,
+                source=FGTransaction.Source.SOFTWARE,
+                crm_order_item_id__in=ids,
+            ).values("crm_order_item_id").annotate(total=Sum("signed_quantity"))
+            .values_list("crm_order_item_id", "total")
+        )
+        for item in items:
+            item.balance = int(item.quantity or 0) + int(totals.get(item.pk) or 0)
+        CRMVerifiedOrderItem.objects.bulk_update(items, ["balance"], batch_size=BATCH_SIZE)
+        last_pk = items[-1].pk
+        processed += len(items)
+
+    cutoff = timezone.localdate() - timedelta(days=44)
+    recent_orders = CRMVerifiedOrder.objects.filter(
+        status="APPROVED", punched=True, verified_at__date__gte=cutoff
     )
-    if not active_product_ids:
-        return Response({'dispatch_pairs': [], 'out_pairs': []})
-
-    # A dispatch counts as a completed sample only when the dispatch item was
-    # explicitly marked sampling by the existing dispatch workflow.
-    dispatch_pairs = list(
-        IMSDispatchItem.objects.filter(
-            sampling=True,
-            product_id__in=active_product_ids,
-        ).values('dispatch__order__original_order__ss_user_id', 'product_id')
-         .distinct()
-    )
-    dispatch_results = [
-        {'party_id': row['dispatch__order__original_order__ss_user_id'],
-         'product_id': row['product_id']}
-        for row in dispatch_pairs
-        if row['dispatch__order__original_order__ss_user_id'] is not None
-    ]
-
-    # In/Out OUT entries are keyed by the selected party name. Return those
-    # names as facts; the frontend matches them against its cached SS users.
-    out_pairs = list(
-        IMSInOutEntry.objects.filter(
-            direction='OUT',
-            product_id__in=active_product_ids,
-        ).values('product_id', 'received_from__name').distinct()
-    )
-    out_results = [
-        {'party_name': row['received_from__name'], 'product_id': row['product_id']}
-        for row in out_pairs
-        if row['received_from__name']
-    ]
-
-    return Response({'dispatch_pairs': dispatch_results, 'out_pairs': out_results})
+    pending_ids = CRMVerifiedOrderItem.objects.filter(
+        crm_order__in=recent_orders, is_rejected=False, balance__gt=0
+    ).values_list("crm_order_id", flat=True).distinct()
+    DispatchInboxOrder.objects.filter(crm_order__in=recent_orders).exclude(
+        crm_order_id__in=pending_ids
+    ).delete()
+    missing_ids = recent_orders.filter(
+        items__is_rejected=False, items__balance__gt=0, fg_ims_inbox__isnull=True
+    ).values_list("pk", flat=True).distinct()
+    batch = []
+    for order_id in missing_ids.iterator(chunk_size=BATCH_SIZE):
+        batch.append(DispatchInboxOrder(crm_order_id=order_id))
+        if len(batch) >= BATCH_SIZE:
+            DispatchInboxOrder.objects.bulk_create(batch, ignore_conflicts=True, batch_size=BATCH_SIZE)
+            batch.clear()
+    if batch:
+        DispatchInboxOrder.objects.bulk_create(batch, ignore_conflicts=True, batch_size=BATCH_SIZE)
+    return processed
 
 
+class BalanceRefreshView(APIView):
+    permission_classes = [IsFGIMSAdmin]
 
-class CRMOrderReportView(APIView):
-    """Paged CRM order-item report with dispatch and outstanding balances."""
+    def post(self, request):
+        try:
+            processed = refresh_all_crm_balances()
+            return Response({
+                "detail": "CRM balances refreshed successfully.",
+                "processed_items": processed,
+            })
+        except Exception:
+            logger.exception("FG IMS balance refresh failed")
+            return Response({
+                "detail": "Balance refresh failed. Check the server logs before retrying."
+            }, status=500)
+
+
+class DashboardView(APIView):
     permission_classes = [IsFGIMSUser]
 
     def get(self, request):
-        from django.db.models import (
-            DecimalField,
-            ExpressionWrapper,
-            F,
-            IntegerField,
-            OuterRef,
-            Subquery,
-            Sum,
-            Value,
-            Count,
-            Q,
-        )
-        from django.db.models.functions import (
-            Coalesce,
-            Greatest,
-            TruncDate,
-        )
-        from orders.models import SSOrderItem
-
-        user = request.user
-
-        qs = CRMVerifiedOrderItem.objects.select_related(
-            "crm_order__crm_user",
-            "crm_order__original_order__ss_user",
-            "crm_order__original_order__assigned_crm",
-            "product",
-        ).filter(
-            crm_order__status="APPROVED",
-            crm_order__punched=True,
-            is_rejected=False,
-        )
-
-        # CRM sees only its assigned orders. ADMIN sees all orders.
-        if not is_admin(user):
-            qs = qs.filter(
-                crm_order__original_order__assigned_crm=user
-            )
-
-        # Date presets for CRM Orders always use CRM verified_at.
-        period = (request.query_params.get("period") or "").lower()
         today = timezone.localdate()
-        from_date = parse_date(request.query_params.get("from_date") or "")
-        to_date = parse_date(request.query_params.get("to_date") or "")
-        if period == "today":
-            from_date = to_date = today
-        elif period == "latest_day":
-            latest_verified = qs.order_by("-crm_order__verified_at").values_list("crm_order__verified_at", flat=True).first()
-            latest_day = timezone.localtime(latest_verified).date() if latest_verified else today
-            from_date = to_date = latest_day
-        elif period == "yesterday":
-            from_date = to_date = today - timedelta(days=1)
-        elif period in ("last_7_days", "last_week"):
-            from_date, to_date = today - timedelta(days=6), today
-        elif period in ("last_30_days", "last_month"):
-            from_date, to_date = today - timedelta(days=29), today
-        elif period == "all":
-            from_date = to_date = None
-
-        if from_date:
-            start_dt = timezone.make_aware(
-                datetime.combine(from_date, time_type.min)
-            )
-            qs = qs.filter(
-                crm_order__verified_at__gte=start_dt
-            )
-
-        if to_date:
-            end_dt = timezone.make_aware(
-                datetime.combine(
-                    to_date + timedelta(days=1),
-                    time_type.min,
-                )
-            )
-            qs = qs.filter(
-                crm_order__verified_at__lt=end_dt
-            )
-
-        # Search
-        search = (
-            request.query_params.get("search") or ""
-        ).strip()
-
-        if search:
-            search_filter = (
-                Q(product__product_name__icontains=search)
-                | Q(
-                    crm_order__original_order__ss_user__party_name__icontains=search
-                )
-                | Q(
-                    crm_order__original_order__ss_user__name__icontains=search
-                )
-                | Q(crm_order__crm_user__name__icontains=search)
-                | Q(
-                    crm_order__original_order__order_id__icontains=search
-                )
-            )
-
-            digits = "".join(
-                ch for ch in search if ch.isdigit()
-            )
-
-            if digits and len(digits) <= 12:
-                numeric_id = int(digits)
-                search_filter |= (
-                    Q(crm_order_id=numeric_id)
-                    | Q(id=numeric_id)
-                    | Q(product_id=numeric_id)
-                    | Q(crm_order__original_order__ss_user_id=numeric_id)
-                )
-
-            qs = qs.filter(search_filter)
-
-        # Actual dispatch quantity from IMSDispatchItem.
-        # No dispatched_quantity column is required in CRMVerifiedOrderItem.
-        dispatched_subquery = (
-            IMSDispatchItem.objects.filter(
-                crm_order_item_id=OuterRef("pk")
-            )
-            .order_by()
-            .values("crm_order_item_id")
-            .annotate(
-                total=Sum("quantity")
-            )
-            .values("total")[:1]
+        p = request.query_params
+        start_date = parse_date(p.get("from_date", "")) or (today - timedelta(days=29))
+        end_date = parse_date(p.get("to_date", "")) or today
+        qs = FGTransaction.objects.select_related("product", "crm_order__crm_user").filter(
+            transaction_date__gte=start_date, transaction_date__lte=end_date
         )
+        if not is_admin(request.user) and request.user.role == "CRM":
+            qs = qs.filter(crm_order__crm_user=request.user)
 
-        dispatched_expr = Coalesce(
-            Subquery(
-                dispatched_subquery,
-                output_field=IntegerField(),
-            ),
-            Value(0),
-            output_field=IntegerField(),
-        )
+        totals = {r["kind"]: int(r["total"] or 0) for r in qs.values("kind").annotate(total=Sum("signed_quantity"))}
+        daily_rows = qs.values("transaction_date", "kind").annotate(total=Sum("signed_quantity")).order_by("transaction_date")
+        daily = {}
+        for row in daily_rows:
+            key = row["transaction_date"].isoformat()
+            daily.setdefault(key, {"date": key, "dispatch_quantity": 0, "in_quantity": 0, "out_quantity": 0})
+            kind = row["kind"]
+            value = abs(int(row["total"] or 0))
+            if kind == "DISPATCH": daily[key]["dispatch_quantity"] = value
+            elif kind == "IN": daily[key]["in_quantity"] = value
+            elif kind == "OUT": daily[key]["out_quantity"] = value
 
-        # Unit price from original SS order item.
-        price_subquery = (
-            SSOrderItem.objects.filter(
-                order_id=OuterRef(
-                    "crm_order__original_order_id"
-                ),
-                product_id=OuterRef("product_id"),
-            )
-            .order_by("id")
-            .values("price")[:1]
-        )
-
-        price_expr = Coalesce(
-            Subquery(
-                price_subquery,
-                output_field=DecimalField(
-                    max_digits=10,
-                    decimal_places=2,
-                ),
-            ),
-            Value(0),
-            output_field=DecimalField(
-                max_digits=10,
-                decimal_places=2,
-            ),
-        )
-
-        balance_expr = Greatest(
-            F("quantity") - dispatched_expr,
-            Value(0),
-            output_field=IntegerField(),
-        )
-
-        amount_expr = ExpressionWrapper(
-            F("quantity") * price_expr,
-            output_field=DecimalField(
-                max_digits=18,
-                decimal_places=2,
-            ),
-        )
-
-        # Annotations for individual report rows.
-        qs = qs.annotate(
-            dispatched_quantity=dispatched_expr,
-            unit_price=price_expr,
-            balance_quantity=balance_expr,
-            amount=amount_expr,
-        )
-
-        # Summary: use direct expressions, not annotation aliases.
-        summary = qs.aggregate(
-            total_quantity=Coalesce(
-                Sum("quantity"),
-                Value(0),
-                output_field=IntegerField(),
-            ),
-            dispatched_quantity=Coalesce(
-                Sum(dispatched_expr),
-                Value(0),
-                output_field=IntegerField(),
-            ),
-            balance_quantity=Coalesce(
-                Sum(balance_expr),
-                Value(0),
-                output_field=IntegerField(),
-            ),
-            total_amount=Coalesce(
-                Sum(amount_expr),
-                Value(0),
-                output_field=DecimalField(
-                    max_digits=18,
-                    decimal_places=2,
-                ),
-            ),
-            item_lines=Count("id"),
-            orders=Count(
-                "crm_order_id",
-                distinct=True,
-            ),
-            parties=Count(
-                "crm_order__original_order__ss_user_id",
-                distinct=True,
-            ),
-        )
-
-        # Pagination
-        try:
-            page_size = min(
-                100,
-                max(
-                    10,
-                    int(request.query_params.get("page_size", 50)),
-                ),
-            )
-            page = max(
-                1,
-                int(request.query_params.get("page", 1)),
-            )
-        except (TypeError, ValueError):
-            return Response(
-                {"detail": "Invalid page or page_size."},
-                status=400,
-            )
-
-        total = qs.count()
-
-        rows = qs.order_by(
-            "-crm_order__verified_at",
-            "-crm_order_id",
-            "id",
-        )[
-            (page - 1) * page_size:
-            page * page_size
-        ]
-
-        results = []
-
-        for item in rows:
-            order = item.crm_order
-            ss_order = order.original_order
-            party = ss_order.ss_user
-
-            results.append({
-                "id": item.pk,
-                "crm_order_id": order.pk,
-                "order_number": order_number(order),
-                "source_order_id": ss_order.order_id,
-                "item_name": item.product.product_name,
-                "product_id": item.product_id,
-                "quantity": int(item.quantity or 0),
-                "unit_price": str(item.unit_price or 0),
-                "amount": str(item.amount or 0),
-                "date": (
-                    timezone.localtime(
-                        order.verified_at
-                    ).date().isoformat()
-                    if order.verified_at else None
-                ),
-                "party_name": (
-                    party.party_name
-                    or party.name
-                    or party.user_id
-                    or ""
-                ),
-                "party_id": party.pk,
-                "crm_name": (
-                    order.crm_user.name
-                    or order.crm_user.user_id
-                ),
-                "remarks": order.remarks or "",
-                "timestamp": order.verified_at,
-                "dispatched_quantity": int(
-                    item.dispatched_quantity or 0
-                ),
-                "balance": max(
-                    int(item.balance_quantity or 0),
-                    0,
-                ),
-                "punched": bool(order.punched),
-            })
-
-        # Daily trend: direct expressions for all calculated totals.
-        trend_rows = (
-            qs.annotate(
-                day=TruncDate("crm_order__verified_at")
-            )
-            .values("day")
-            .annotate(
-                order_quantity=Coalesce(
-                    Sum("quantity"),
-                    Value(0),
-                    output_field=IntegerField(),
-                ),
-                dispatched_quantity=Coalesce(
-                    Sum(dispatched_expr),
-                    Value(0),
-                    output_field=IntegerField(),
-                ),
-                balance_quantity=Coalesce(
-                    Sum(balance_expr),
-                    Value(0),
-                    output_field=IntegerField(),
-                ),
-                amount=Coalesce(
-                    Sum(amount_expr),
-                    Value(0),
-                    output_field=DecimalField(
-                        max_digits=18,
-                        decimal_places=2,
-                    ),
-                ),
-            )
-            .order_by("day")[:180]
-        )
-
-        trend = [
-            {
-                "date": (
-                    row["day"].isoformat()
-                    if row["day"] else None
-                ),
-                "order_quantity": int(
-                    row["order_quantity"] or 0
-                ),
-                "dispatched_quantity": int(
-                    row["dispatched_quantity"] or 0
-                ),
-                "balance_quantity": int(
-                    row["balance_quantity"] or 0
-                ),
-                "amount": str(row["amount"] or 0),
-            }
-            for row in trend_rows
-        ]
-
-        # Party-wise report
-        party_rows = (
-            qs.values(
-                "crm_order__original_order__ss_user__party_name",
-                "crm_order__original_order__ss_user__name",
-            )
-            .annotate(
-                order_quantity=Coalesce(
-                    Sum("quantity"),
-                    Value(0),
-                    output_field=IntegerField(),
-                ),
-                dispatched_quantity=Coalesce(
-                    Sum(dispatched_expr),
-                    Value(0),
-                    output_field=IntegerField(),
-                ),
-                balance_quantity=Coalesce(
-                    Sum(balance_expr),
-                    Value(0),
-                    output_field=IntegerField(),
-                ),
-                amount=Coalesce(
-                    Sum(amount_expr),
-                    Value(0),
-                    output_field=DecimalField(
-                        max_digits=18,
-                        decimal_places=2,
-                    ),
-                ),
-                orders=Count(
-                    "crm_order_id",
-                    distinct=True,
-                ),
-            )
-            .order_by("-balance_quantity")[:10]
-        )
-
-        parties = [
-            {
-                "party_name": (
-                    row[
-                        "crm_order__original_order__ss_user__party_name"
-                    ]
-                    or row[
-                        "crm_order__original_order__ss_user__name"
-                    ]
-                    or "—"
-                ),
-                "order_quantity": int(
-                    row["order_quantity"] or 0
-                ),
-                "dispatched_quantity": int(
-                    row["dispatched_quantity"] or 0
-                ),
-                "balance_quantity": int(
-                    row["balance_quantity"] or 0
-                ),
-                "amount": str(row["amount"] or 0),
-                "orders": int(row["orders"] or 0),
-            }
-            for row in party_rows
-        ]
-
+        dispatch_qs = qs.filter(kind="DISPATCH")
+        top_products_qs = dispatch_qs.values("product__product_name").annotate(
+            total=Sum("signed_quantity"), entries=Count("id")
+        ).order_by("total")[:10]
+        top_products = [{"product_name": r["product__product_name"], "quantity": abs(int(r["total"] or 0)), "entries": r["entries"]} for r in top_products_qs]
+        party_qs = dispatch_qs.exclude(party_name="").values("party_name").annotate(
+            total=Sum("signed_quantity"), entries=Count("id")
+        ).order_by("total")[:10]
+        party_performance = [{"party_name": r["party_name"], "quantity": abs(int(r["total"] or 0)), "entries": r["entries"]} for r in party_qs]
+        crm_qs = dispatch_qs.filter(crm_order__isnull=False).values(
+            "crm_order__crm_user_id", "crm_order__crm_user__name", "crm_order__crm_user__user_id"
+        ).annotate(total=Sum("signed_quantity"), entries=Count("id")).order_by("total")[:10]
+        crm_performance = [{"crm_name": r["crm_order__crm_user__name"] or r["crm_order__crm_user__user_id"] or f'CRM #{r["crm_order__crm_user_id"]}',
+                            "quantity": abs(int(r["total"] or 0)), "entries": r["entries"]} for r in crm_qs]
+        latest = [row_data(x) for x in qs.order_by("-transaction_date", "-id")[:12]]
         return Response({
-            "count": total,
-            "page": page,
-            "page_size": page_size,
-            "summary": summary,
-            "results": results,
-            "trend": trend,
-            "parties": parties,
-            "has_next": page * page_size < total,
-            "has_previous": page > 1,
+            "from_date": start_date, "to_date": end_date,
+            "dispatch_quantity": abs(totals.get("DISPATCH", 0)),
+            "in_quantity": abs(totals.get("IN", 0)), "out_quantity": abs(totals.get("OUT", 0)),
+            "total_entries": qs.count(), "trend": list(daily.values()),
+            "top_products": top_products, "party_performance": party_performance,
+            "crm_performance": crm_performance, "latest_activity": latest,
         })
 
 
-def _sales_overview_data(request):
-    start=parse_date(request.query_params.get('from_date') or '') or timezone.localdate()-timedelta(days=29)
-    end=parse_date(request.query_params.get('to_date') or '') or timezone.localdate()
-    dispatches=IMSDispatch.objects.filter(dispatch_date__range=(start,end))
-    if not is_admin(request.user) and getattr(request.user, 'role', None) == 'CRM':
-        dispatches=dispatches.filter(order__original_order__assigned_crm=request.user)
-    lines=IMSDispatchItem.objects.filter(dispatch__in=dispatches)
-    summary={'dispatch_quantity':lines.aggregate(v=Coalesce(Sum('quantity'),0))['v'],
-             'dispatch_lines':lines.count(),'orders':dispatches.values('order_id').distinct().count(),
-             'parties':dispatches.values('party_name').distinct().count(),
-             'products':lines.values('product_id').distinct().count()}
-    products=list(lines.values('product_id','product__product_name').annotate(dispatch_quantity=Sum('quantity'),dispatch_entries=Count('id'),party_count=Count('dispatch__party_name',distinct=True)).order_by('-dispatch_quantity')[:20])
-    parties=[{'dispatch__party_name':x['party_name'],'dispatch_quantity':x['dispatch_quantity'],'order_count':x['order_count'],'party_count':x['party_count']} for x in dispatches.values('party_name').annotate(dispatch_quantity=Coalesce(Sum('items__quantity'),0),order_count=Count('order_id',distinct=True),party_count=Count('party_name',distinct=True)).order_by('-dispatch_quantity')[:20]]
-    trend=list(lines.values('dispatch__dispatch_date').annotate(dispatch_quantity=Coalesce(Sum('quantity'),0)).order_by('dispatch__dispatch_date'))
-    trend=[{'date':x['dispatch__dispatch_date'],'dispatch_quantity':x['dispatch_quantity']} for x in trend]
-    return {'summary':summary,'products':products,'parties':parties,'trend':trend}
+class TransactionImportTemplateView(APIView):
+    permission_classes = [IsFGIMSAdmin]
 
-@api_view(['GET'])
-@permission_classes([IsFGIMSUser])
-def ims_sales_overview(request):
-    return Response(_sales_overview_data(request))
+    def get(self, request):
+        wb = Workbook(write_only=True)
+        ws = wb.create_sheet("Main FG Import")
+        ws.append(["Date", "Item Name", "Stock", "ID", "Party"])
+        guide = wb.create_sheet("Instructions")
+        guide.append(["Column", "Required format"])
+        guide.append(["Date", "Excel date or YYYY-MM-DD"])
+        guide.append(["Item Name", "Exact Product Name or existing Product ID"])
+        guide.append(["Stock", "Dispatch/OUT negative; IN positive"])
+        guide.append(["ID", "Unique external ID; existing ID is updated only when values change"])
+        guide.append(["Party", "Party / Received From"])
+        out = BytesIO()
+        wb.save(out)
+        out.seek(0)
+        return FileResponse(out, as_attachment=True, filename="fg-ims-import-template.xlsx")
 
-@api_view(['GET'])
-@permission_classes([IsFGIMSUser])
-def ims_product_analytics(request):
-    start=parse_date(request.query_params.get('from_date') or '')
-    end=parse_date(request.query_params.get('to_date') or '')
-    qs=IMSDispatchItem.objects.all()
-    if not is_admin(request.user) and getattr(request.user, 'role', None) == 'CRM':
-        qs=qs.filter(dispatch__order__original_order__assigned_crm=request.user)
-    if start: qs=qs.filter(dispatch__dispatch_date__gte=start)
-    if end: qs=qs.filter(dispatch__dispatch_date__lte=end)
-    rows=qs.values('product_id','product__product_name').annotate(dispatch_quantity=Sum('quantity'),dispatch_entries=Count('id'),party_count=Count('dispatch__party_name',distinct=True)).order_by('-dispatch_quantity')
-    return Response({'results':list(rows)})
 
-@api_view(['GET'])
-@permission_classes([IsFGIMSUser])
-def ims_party_analytics(request):
-    start=parse_date(request.query_params.get('from_date') or '')
-    end=parse_date(request.query_params.get('to_date') or '')
-    qs=IMSDispatch.objects.all()
-    if not is_admin(request.user) and getattr(request.user, 'role', None) == 'CRM':
-        qs=qs.filter(order__original_order__assigned_crm=request.user)
-    if start: qs=qs.filter(dispatch_date__gte=start)
-    if end: qs=qs.filter(dispatch_date__lte=end)
-    rows=qs.values('party_name','order__original_order__ss_user__user_id').annotate(dispatch_quantity=Coalesce(Sum('items__quantity'),0),dispatch_entries=Count('items'),order_count=Count('order_id',distinct=True),product_count=Count('items__product_id',distinct=True)).order_by('-dispatch_quantity')
-    return Response({'results':[{'party_name':x['party_name'],'party_id':x['order__original_order__ss_user__user_id'],'dispatch_quantity':x['dispatch_quantity'],'dispatch_entries':x['dispatch_entries'],'order_count':x['order_count'],'product_count':x['product_count']} for x in rows]})
-
-@api_view(['GET'])
-@permission_classes([IsFGIMSUser])
-def ims_owner_dashboard(request):
-    return Response(_sales_overview_data(request))
-
-@api_view(['GET'])
-@permission_classes([IsFGIMSUser])
-def ims_dispatch_trend(request):
-    qs=IMSDispatchItem.objects.all()
-    if not is_admin(request.user) and getattr(request.user, 'role', None) == 'CRM':
-        qs=qs.filter(dispatch__order__original_order__assigned_crm=request.user)
-    start=parse_date(request.query_params.get('from_date') or '')
-    end=parse_date(request.query_params.get('to_date') or '')
-    if start: qs=qs.filter(dispatch__dispatch_date__gte=start)
-    if end: qs=qs.filter(dispatch__dispatch_date__lte=end)
-    rows=qs.values('dispatch__dispatch_date').annotate(dispatch_quantity=Coalesce(Sum('quantity'),0)).order_by('dispatch__dispatch_date')
-    return Response({'results':[{'date':x['dispatch__dispatch_date'],'dispatch_quantity':x['dispatch_quantity']} for x in rows]})
-
-@api_view(['GET'])
-@permission_classes([IsFGIMSUser])
-def ims_crm_analytics(request):
-    qs=IMSDispatch.objects.all()
-    if not is_admin(request.user) and getattr(request.user, 'role', None) == 'CRM':
-        qs=qs.filter(order__original_order__assigned_crm=request.user)
-    rows=qs.values('order__crm_user_id','order__crm_user__name').annotate(dispatch_quantity=Coalesce(Sum('items__quantity'),0),dispatches=Count('id')).order_by('-dispatch_quantity')
-    return Response({'results':[{'id':x['order__crm_user_id'],'crm_user_id':x['order__crm_user_id'],'crm_name':x['order__crm_user__name'],'dispatch_quantity':x['dispatch_quantity'],'dispatches':x['dispatches']} for x in rows]})
+class TransactionExportView(APIView):
+    permission_classes = [IsFGIMSAdmin]
+    def get(self, request):
+        qs = FGTransaction.objects.select_related("product").order_by("transaction_date", "id")
+        wb = Workbook(write_only=True); ws = wb.create_sheet("Main FG")
+        ws.append(["Date", "Item Name", "Stock", "ID", "Party"])
+        for x in qs.iterator(chunk_size=3000):
+            ws.append([x.transaction_date.isoformat(), x.product.product_name, x.signed_quantity, x.external_id, x.party_name])
+        out = BytesIO(); wb.save(out); out.seek(0)
+        return FileResponse(out, as_attachment=True, filename="fg-ims-main-fg-export.xlsx")

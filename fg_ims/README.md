@@ -1,39 +1,41 @@
-# FG IMS update notes
+# FG IMS
 
-This folder contains FG IMS-only backend changes. No `orders`, `accounts`, `products`, or other app files are changed.
+## Balance design
+- `CRMVerifiedOrderItem.balance` is the only balance field used by FG IMS.
+- No opening-balance model/table is created.
+- When an approved order is punched, its item balance is rebuilt as `quantity + SUM(FGTransaction.signed_quantity for DISPATCH)`.
+- Dispatch rows are stored as negative quantities. Partial dispatch and over-dispatch are allowed; a negative balance is valid.
+- Historical Google Sheet dispatches and software dispatches are both included in the calculation after import. Re-importing the same external ID does not create duplicates.
+- Run `python manage.py refresh_crm_balances` once after replacing this app to repair all existing CRM item balances and rebuild recent pending inbox markers. Run it again after a full historical import if required.
 
-## Legacy dispatch import workflow
+## Transactions and import
+- `FGTransaction` is the unified movement table for DISPATCH, IN and OUT.
+- Dispatch and OUT quantities are negative; IN quantities are positive.
+- External ID is the unique upsert key: unchanged rows are not rewritten, changed rows are updated, and missing IDs are created.
+- Excel import is streamed in batches and accepts the columns `Date, Item Name, Stock, ID, Party`; it detects the data worksheet even when the Instructions tab is active, validates each row, and returns up to 100 row errors. The browser must generate the multipart boundary (the frontend intentionally does not set `Content-Type` manually).
+- Excel import, template download and full export are ADMIN-only at both API and UI levels.
 
-1. Open Dispatch Register / Dispatch History and download the Excel template.
-2. Upload `.xlsx` or `.xlsm`. The API verifies that the uploaded file exists in the configured Django storage before creating a queued job.
-3. Click **Start Import**. The API launches a detached one-shot `process_fg_ims_imports --once --job-id <id>` process. The frontend polls the job status and shows rows scanned, created, updated, skipped, and errors. You do not need to open a terminal and start the command for every upload.
-4. The worker opens the file through Django's configured storage backend, not by assuming a direct filesystem path.
+## Permissions and pages
+- Dispatch Inbox is limited to approved, punched orders verified within the last 45 calendar days.
+- CRM users see their own DISPATCH records plus IN/OUT movements in the unified register. ADMIN and other authorized FG IMS roles retain their existing visibility. Edit/delete is restricted to ADMIN and the owning CRM.
+- Dispatch Register contains DISPATCH, IN and OUT transactions. IN/OUT entry page is only for creating stock movement entries; it does not duplicate the register.
+- CRM Orders Intelligence and Not In Stock reporting are removed from this FG IMS module.
+- Overview contains daily dispatch trend, top moving products, party performance, CRM performance and latest transaction activity.
 
-For a long-running production setup, a dedicated worker process can still be run with `python manage.py process_fg_ims_imports`. The web service and worker must share the same media storage. If using separate Render services, configure shared persistent/object storage (or a shared persistent disk); separate local filesystems do not share uploaded media. A persistent storage backend is also recommended so uploads survive deploys/restarts.
+## Database safety
+- This app update does not add, remove or alter any Django model fields/tables, so it does not require a new FG IMS migration.
+- Do not reset or modify `orders` or `products` migrations. Do not run `migrate fg_ims zero`.
+- Keep a database backup before replacing the app and running the balance refresh command.
 
-## Historical dispatch Excel format
+## Install
+1. Back up `db.sqlite3`.
+2. Replace only `backend/fg_ims` with this folder.
+3. Replace only `frontend/src/fg_ims` with the frontend folder.
+4. Run `python manage.py check`.
+5. Run `python manage.py makemigrations --check --dry-run fg_ims` (it should report no changes).
+6. Run `python manage.py migrate` only if other already-pending migrations are expected; this FG IMS update adds none.
+7. Import the historical Main FG Excel file through ADMIN's Dispatch Register.
+8. Run `python manage.py refresh_crm_balances` to rebuild every CRM item balance and the recent dispatch inbox.
+9. Run `python manage.py test fg_ims`.
 
-Accepted columns: Date, Item Code, Quantity, Order Item Reference, Party. Negative Google Sheet OUT quantities are converted to positive dispatch quantities. The order reference resolves CRM order ID, CRM item ID, CRM prefix and source timestamp. The CRM item must belong to that order and match the product. Party text is informational; canonical party details come from the CRM order.
-
-The import is streamed in batches of 3,000 rows, with a 250,000-row and 50 MB workbook limit. The idempotency key uses CRM order ID + CRM item ID + source timestamp. Re-uploading the same data does not create duplicate dispatch items. Historical rows are not appended back to Google Sheets.
-
-## Dispatch search and quantity entry
-
-Dispatch order search is debounced (320 ms), only queries after at least two characters, ignores stale responses, and caches exact searches in memory for the current page session. Quantity fields are text-based numeric inputs so browser number spinners do not change values with arrow keys; Arrow Up/Down moves focus between quantity rows, and Tab continues to work normally.
-
-## Safety
-
-- Historical imports write only to FG IMS dispatch tables and FG IMS dispatch inbox snapshots.
-- They do not invoke the old `orders` app dispatch model.
-- They are not synced back to Google Sheets.
-- Keep the `orders` app and existing CRM records untouched.
-- Run `python manage.py check` and FG IMS tests in the full project environment before deployment.
-
-## Lightweight Dispatch search and timeline (Dec 2026)
-
-- `GET orders/pending-dispatch/?mode=ids` returns only `crm_order_id` and the generated order number. It does not join or serialize party, CRM, or product data for the dropdown.
-- `GET orders/pending-dispatch/?order_id=<id>` loads the selected order and its pending product rows only after the dispatcher selects an order.
-- `GET orders/timeline/` lists approved, punched CRM orders that have **zero** `IMSDispatchItem` entries. An order is removed from this timeline as soon as any item is dispatched, including a partial dispatch. CRM users see only their assigned CRM orders; DIS and ADMIN can see all orders.
-- Timeline date presets are `today`, `yesterday`, `last_7_days`, `last_30_days`, and `custom` (`from_date`, `to_date`).
-- No migration is required for these endpoints; they use the existing dispatch inbox and dispatch item tables.
-- `today` now means the actual local calendar day for CRM Orders, Dispatch Register, and Not In Stock. Legacy `latest_day` remains accepted by the backend for older clients.
+Root URL include remains `path("api/fg-ims/", include("fg_ims.urls"))`.

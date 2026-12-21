@@ -132,7 +132,7 @@ class CRMVerifiedOrderItemLiteSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = CRMVerifiedOrderItem
-        fields = ['id', 'product', 'product_name', 'quantity','ss_virtual_stock']  # 👈 is_rejected हटाया
+        fields = ['id', 'product', 'product_name', 'quantity','balance','ss_virtual_stock']  # 👈 is_rejected हटाया
 
 
 
