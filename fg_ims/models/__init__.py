@@ -1,1 +1,1 @@
-from .inventory import DispatchInboxOrder, FGTransaction, IMSSamplingProduct, IMSSamplingResult, ReceivedFromOption
+from .inventory import DispatchInboxOrder, FGTransaction, IMSSamplingProduct, IMSSamplingResult, ReceivedFromOption, BalanceRefreshJob

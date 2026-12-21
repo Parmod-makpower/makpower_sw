@@ -4,7 +4,7 @@ from .views import (
     TransactionListCreateView, TransactionDetailView,
     ReceivedFromView, SamplingProductListCreateView, SamplingRecalculateView,
     SamplingReportView, LegacyDispatchImportView, DashboardView, TransactionExportView, TransactionImportTemplateView,
-    BalanceRefreshView,
+    BalanceRefreshView, BalanceRefreshRetryView,
 )
 
 urlpatterns = [
@@ -21,6 +21,7 @@ urlpatterns = [
     path("sampling/report/", SamplingReportView.as_view(), name="fgims-sampling-report"),
     path("reports/dashboard/", DashboardView.as_view(), name="fgims-dashboard"),
     path("settings/refresh-balances/", BalanceRefreshView.as_view(), name="fgims-refresh-balances"),
+    path("settings/refresh-balances/<int:job_id>/retry/", BalanceRefreshRetryView.as_view(), name="fgims-refresh-balances-retry"),
     path("transactions/import-template/", TransactionImportTemplateView.as_view(), name="fgims-transaction-import-template"),
     path("transactions/export/", TransactionExportView.as_view(), name="fgims-transaction-export"),
 ]

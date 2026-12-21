@@ -1,5 +1,5 @@
 from django.contrib import admin
-from .models import DispatchInboxOrder, FGTransaction, IMSSamplingProduct, IMSSamplingResult, ReceivedFromOption
+from .models import DispatchInboxOrder, FGTransaction, IMSSamplingProduct, IMSSamplingResult, ReceivedFromOption, BalanceRefreshJob
 
 @admin.register(FGTransaction)
 class FGTransactionAdmin(admin.ModelAdmin):
@@ -17,3 +17,4 @@ class DispatchInboxOrderAdmin(admin.ModelAdmin):
 admin.site.register(IMSSamplingProduct)
 admin.site.register(IMSSamplingResult)
 admin.site.register(ReceivedFromOption)
+admin.site.register(BalanceRefreshJob)

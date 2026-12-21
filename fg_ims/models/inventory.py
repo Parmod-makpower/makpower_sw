@@ -119,3 +119,63 @@ class ReceivedFromOption(models.Model):
     def __str__(self):
         return self.name
 
+
+
+class BalanceRefreshJob(models.Model):
+    """Persistent, resumable progress for a full CRM balance rebuild."""
+
+    class Status(models.TextChoices):
+        PENDING = "PENDING", "Pending"
+        RUNNING = "RUNNING", "Running"
+        COMPLETED = "COMPLETED", "Completed"
+        FAILED = "FAILED", "Failed"
+
+    class Phase(models.TextChoices):
+        BALANCES = "BALANCES", "Recalculating balances"
+        INBOX_CLEANUP = "INBOX_CLEANUP", "Synchronizing dispatch inbox"
+        INBOX_CREATE = "INBOX_CREATE", "Synchronizing dispatch inbox"
+        COMPLETED = "COMPLETED", "Completed"
+
+    status = models.CharField(
+        max_length=12, choices=Status.choices, default=Status.PENDING, db_index=True
+    )
+    phase = models.CharField(
+        max_length=20, choices=Phase.choices, default=Phase.BALANCES
+    )
+    # A unique non-null slot guarantees only one active full refresh at a time.
+    # Completed/failed jobs release the slot by setting it back to NULL.
+    active_slot = models.PositiveSmallIntegerField(
+        null=True, blank=True, unique=True, editable=False
+    )
+    total_items = models.PositiveBigIntegerField(default=0)
+    processed_items = models.PositiveBigIntegerField(default=0)
+    last_processed_pk = models.PositiveBigIntegerField(default=0)
+    max_item_pk = models.PositiveBigIntegerField(default=0)
+    total_inbox_orders = models.PositiveBigIntegerField(default=0)
+    processed_inbox_orders = models.PositiveBigIntegerField(default=0)
+    last_inbox_order_pk = models.PositiveBigIntegerField(default=0)
+    max_order_pk = models.PositiveBigIntegerField(default=0)
+    inbox_cutoff_date = models.DateField()
+    error_message = models.TextField(blank=True, default="")
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="fg_ims_balance_refresh_jobs",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+    heartbeat_at = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "fg_ims_balance_refresh_job"
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["status", "created_at"], name="fgims_baljob_status_created"),
+        ]
+
+    def __str__(self):
+        return f"Balance refresh #{self.pk} ({self.status})"

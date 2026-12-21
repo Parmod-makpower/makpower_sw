@@ -25,6 +25,11 @@ from orders.models import CRMVerifiedOrder, CRMVerifiedOrderItem, SSOrder
 from products.models import Product
 from products.utils import write_to_sheet
 from .models import DispatchInboxOrder, FGTransaction, IMSSamplingProduct, IMSSamplingResult, ReceivedFromOption
+from .models import BalanceRefreshJob
+from .balance_refresh import (
+    start_balance_refresh_job, retry_balance_refresh_job,
+    run_balance_refresh_inline,
+)
 from .permissions import IsFGIMSUser, IsFGIMSAdmin, CanDispatch, CanViewSamplingReport, is_admin
 from .utils import crm_code, order_number
 
@@ -1018,75 +1023,98 @@ class LegacyDispatchImportView(APIView):
 
 
 def refresh_all_crm_balances():
-    """Rebuild CRM balances using software-origin dispatches only.
+    """CLI compatibility wrapper; HTTP requests must use the background job API."""
+    return run_balance_refresh_inline()
 
-    Legacy Google Sheet rows remain in FGTransaction for reports but are not
-    subtracted again because historic balances may already include them.
-    """
-    last_pk = 0
-    processed = 0
-    while True:
-        items = list(
-            CRMVerifiedOrderItem.objects.filter(pk__gt=last_pk)
-            .order_by("pk")
-            .only(CRMVerifiedOrderItem._meta.pk.name, "quantity", "crm_order_id")[:BATCH_SIZE]
-        )
-        if not items:
-            break
-        ids = [item.pk for item in items]
-        totals = dict(
-            FGTransaction.objects.filter(
-                kind=FGTransaction.Kind.DISPATCH,
-                source=FGTransaction.Source.SOFTWARE,
-                crm_order_item_id__in=ids,
-            ).values("crm_order_item_id").annotate(total=Sum("signed_quantity"))
-            .values_list("crm_order_item_id", "total")
-        )
-        for item in items:
-            item.balance = int(item.quantity or 0) + int(totals.get(item.pk) or 0)
-        CRMVerifiedOrderItem.objects.bulk_update(items, ["balance"], batch_size=BATCH_SIZE)
-        last_pk = items[-1].pk
-        processed += len(items)
 
-    cutoff = timezone.localdate() - timedelta(days=44)
-    recent_orders = CRMVerifiedOrder.objects.filter(
-        status="APPROVED", punched=True, verified_at__date__gte=cutoff
-    )
-    pending_ids = CRMVerifiedOrderItem.objects.filter(
-        crm_order__in=recent_orders, is_rejected=False, balance__gt=0
-    ).values_list("crm_order_id", flat=True).distinct()
-    DispatchInboxOrder.objects.filter(crm_order__in=recent_orders).exclude(
-        crm_order_id__in=pending_ids
-    ).delete()
-    missing_ids = recent_orders.filter(
-        items__is_rejected=False, items__balance__gt=0, fg_ims_inbox__isnull=True
-    ).values_list("pk", flat=True).distinct()
-    batch = []
-    for order_id in missing_ids.iterator(chunk_size=BATCH_SIZE):
-        batch.append(DispatchInboxOrder(crm_order_id=order_id))
-        if len(batch) >= BATCH_SIZE:
-            DispatchInboxOrder.objects.bulk_create(batch, ignore_conflicts=True, batch_size=BATCH_SIZE)
-            batch.clear()
-    if batch:
-        DispatchInboxOrder.objects.bulk_create(batch, ignore_conflicts=True, batch_size=BATCH_SIZE)
-    return processed
+def _balance_refresh_job_data(job):
+    if not job:
+        return None
+
+    total = int(job.total_items or 0) + int(job.total_inbox_orders or 0)
+    processed = int(job.processed_items or 0) + int(job.processed_inbox_orders or 0)
+
+    if job.status == BalanceRefreshJob.Status.COMPLETED:
+        percent = 100
+    elif job.phase == BalanceRefreshJob.Phase.BALANCES:
+        percent = int((job.processed_items / job.total_items) * 95) if job.total_items else 0
+    elif job.phase == BalanceRefreshJob.Phase.INBOX_CLEANUP:
+        percent = 95
+    else:
+        inbox_percent = (
+            int((job.processed_inbox_orders / job.total_inbox_orders) * 5)
+            if job.total_inbox_orders else 0
+        )
+        percent = min(99, 95 + inbox_percent)
+
+    return {
+        "id": job.pk,
+        "status": job.status,
+        "phase": job.phase,
+        "progress_percent": max(0, min(100, percent)),
+        "processed_items": int(job.processed_items or 0),
+        "total_items": int(job.total_items or 0),
+        "processed_inbox_orders": int(job.processed_inbox_orders or 0),
+        "total_inbox_orders": int(job.total_inbox_orders or 0),
+        "processed_records": processed,
+        "total_records": total,
+        "error_message": job.error_message,
+        "created_at": job.created_at,
+        "started_at": job.started_at,
+        "finished_at": job.finished_at,
+        "heartbeat_at": job.heartbeat_at,
+    }
 
 
 class BalanceRefreshView(APIView):
     permission_classes = [IsFGIMSAdmin]
 
+    def get(self, request):
+        job = BalanceRefreshJob.objects.order_by("-created_at", "-pk").first()
+        return Response({"job": _balance_refresh_job_data(job)})
+
     def post(self, request):
         try:
-            processed = refresh_all_crm_balances()
-            return Response({
-                "detail": "CRM balances refreshed successfully.",
-                "processed_items": processed,
-            })
+            job, created = start_balance_refresh_job(request.user)
+            return Response(
+                {
+                    "detail": (
+                        "Balance refresh job queued."
+                        if created else "A balance refresh job is already active."
+                    ),
+                    "created": created,
+                    "job": _balance_refresh_job_data(job),
+                },
+                status=202 if created else 200,
+            )
         except Exception:
-            logger.exception("FG IMS balance refresh failed")
+            logger.exception("Could not start FG IMS balance refresh job")
+            return Response(
+                {"detail": "Could not start the balance refresh. Check server logs."},
+                status=500,
+            )
+
+
+class BalanceRefreshRetryView(APIView):
+    permission_classes = [IsFGIMSAdmin]
+
+    def post(self, request, job_id):
+        try:
+            job = retry_balance_refresh_job(job_id)
             return Response({
-                "detail": "Balance refresh failed. Check the server logs before retrying."
-            }, status=500)
+                "detail": "Balance refresh resumed from its last saved checkpoint.",
+                "job": _balance_refresh_job_data(job),
+            }, status=202)
+        except BalanceRefreshJob.DoesNotExist:
+            return Response({"detail": "Balance refresh job was not found."}, status=404)
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=409)
+        except Exception:
+            logger.exception("Could not retry FG IMS balance refresh job")
+            return Response(
+                {"detail": "Could not retry the balance refresh. Check server logs."},
+                status=500,
+            )
 
 
 class DashboardView(APIView):
