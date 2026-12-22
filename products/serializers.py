@@ -376,7 +376,7 @@ class ProductWithSaleNameSerializer(serializers.ModelSerializer):
         user = getattr(request, "user", None)
         role = getattr(user, "role", None)
 
-        if  role in ["SS", "ASM"]:
+        if  role in ["SS", "ASM", "RW"]:
             return obj.price
 
         elif role == "DS":
@@ -406,7 +406,7 @@ class ProductWithSaleNameSerializer(serializers.ModelSerializer):
             data.pop("ds_price", None)
             data.pop("dlr_price", None)
 
-        if role not in ["SS", "ASM", "DS", "DLR", "ADMIN", "AC", "CRM"]:
+        if role not in ["SS", "ASM","RW", "DS", "DLR", "ADMIN", "AC", "CRM"]:
             data.pop("price", None)
 
         return data

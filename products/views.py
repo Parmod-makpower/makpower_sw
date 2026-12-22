@@ -719,7 +719,7 @@ def get_all_products_with_salenames(request):
     else:
         products = Product.objects.filter(is_active=True)
 
-        if role in ["SS", "ASM"]:
+        if role in ["SS", "ASM", "RW"]:
             products = products.filter(show_to_ss=True)
         elif role == "DS":
             products = products.filter(show_to_ds=True)
