@@ -474,8 +474,11 @@ class TransactionDetailView(APIView):
 
     @transaction.atomic
     def patch(self, request, pk):
+        # Lock only the transaction row. On PostgreSQL, select_for_update() combined
+        # with select_related() on nullable crm_order can raise SQLSTATE 0A000
+        # (FOR UPDATE cannot be applied to the nullable side of an outer join).
         obj = get_object_or_404(
-            FGTransaction.objects.select_for_update().select_related("crm_order"),
+            FGTransaction.objects.select_for_update(of=("self",)),
             pk=pk
         )
         if not can_edit_transaction(request.user, obj):
@@ -770,6 +773,7 @@ class LegacyDispatchImportView(APIView):
                     product_by_id[str(product.pk)] = product
 
                 batch = []
+                seen_inout_external_ids = set()
 
                 def add_error(row_number, message):
                     stats["skipped"] += 1
@@ -925,8 +929,7 @@ class LegacyDispatchImportView(APIView):
                             if numeric_product_id == numeric_product_id.to_integral_value():
                                 product_code = str(int(numeric_product_id))
                         signed_quantity = parse_import_quantity(raw_quantity)
-                        if signed_quantity == 0:
-                            raise ValueError("Quantity cannot be zero.")
+                        # Zero-quantity rows are valid audit entries and must be retained.
                         external_id = str(raw_external_id or "").strip()
                         party_name = str(raw_party or "").strip()
 
@@ -958,6 +961,15 @@ class LegacyDispatchImportView(APIView):
                             )
                             signed_quantity = abs(signed_quantity) if kind == FGTransaction.Kind.IN else -abs(signed_quantity)
                             source = FGTransaction.Source.GOOGLE_SHEET
+                            # Main FG IN/OUT IDs contain only Excel timestamp. Keep the
+                            # original ID for its first occurrence (so existing imports
+                            # continue to upsert), and disambiguate later rows with their
+                            # stable worksheet row number. This prevents different products
+                            # sharing the timestamp from overwriting one another.
+                            if external_id in seen_inout_external_ids:
+                                external_id = f"{external_id}#R{row_number}"
+                            else:
+                                seen_inout_external_ids.add(external_id)
                             try:
                                 source_timestamp = timezone.make_aware(
                                     from_excel(float(Decimal(inout_parts[1]))),
