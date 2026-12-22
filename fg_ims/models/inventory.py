@@ -217,3 +217,41 @@ class LegacyImportJob(models.Model):
 
     def __str__(self):
         return f"FG IMS import #{self.pk} ({self.status})"
+
+
+class FGIMSDeleteJob(models.Model):
+    """Background, progress-tracked deletion of FG transactions only."""
+
+    class Status(models.TextChoices):
+        PENDING = "PENDING", "Pending"
+        RUNNING = "RUNNING", "Running"
+        COMPLETED = "COMPLETED", "Completed"
+        FAILED = "FAILED", "Failed"
+
+    delete_all = models.BooleanField(default=False)
+    transaction_ids = models.JSONField(default=list, blank=True)
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.PENDING, db_index=True)
+    total_rows = models.PositiveBigIntegerField(default=0)
+    processed_rows = models.PositiveBigIntegerField(default=0)
+    deleted_rows = models.PositiveBigIntegerField(default=0)
+    progress_percent = models.PositiveSmallIntegerField(default=0)
+    max_pk = models.PositiveBigIntegerField(default=0)
+    last_pk = models.PositiveBigIntegerField(default=0)
+    error_message = models.TextField(blank=True, default="")
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="fg_ims_delete_jobs",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+    heartbeat_at = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "fg_ims_delete_job"
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["status", "created_at"], name="fgims_deljob_status_created")]
+
+    def __str__(self):
+        return f"FG IMS delete #{self.pk} ({self.status})"

@@ -1,7 +1,7 @@
 from django.urls import path
 from .views import (
     PendingOrdersView, PendingTimelineView, DispatchCreateView, DispatchListView,
-    TransactionListCreateView, TransactionDetailView,
+    TransactionListCreateView, TransactionDetailView, TransactionBulkDeleteView, TransactionBulkDeleteJobStatusView,
     ReceivedFromView, SamplingProductListCreateView, SamplingRecalculateView,
     SamplingReportView, LegacyDispatchImportView, DashboardView, TransactionExportView, TransactionImportTemplateView,
     BalanceRefreshView, BalanceRefreshRetryView,
@@ -16,6 +16,8 @@ urlpatterns = [
     path("dispatches/legacy-import/", LegacyDispatchImportQueueView.as_view(), name="fgims-legacy-import"),
     path("dispatches/legacy-import/<int:job_id>/", LegacyDispatchImportJobStatusView.as_view(), name="fgims-legacy-import-status"),
     path("transactions/<int:pk>/", TransactionDetailView.as_view(), name="fgims-transaction-detail"),
+    path("transactions/bulk-delete/", TransactionBulkDeleteView.as_view(), name="fgims-transaction-bulk-delete"),
+    path("transactions/bulk-delete/<int:job_id>/", TransactionBulkDeleteJobStatusView.as_view(), name="fgims-transaction-bulk-delete-status"),
     path("inout/", TransactionListCreateView.as_view(), name="fgims-inout"),
     path("received-from/", ReceivedFromView.as_view(), name="fgims-received-from"),
     path("sampling/products/", SamplingProductListCreateView.as_view(), name="fgims-sampling-products"),

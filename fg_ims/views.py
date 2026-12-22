@@ -8,7 +8,7 @@ from itertools import chain
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Sum, Q, Count, Exists, OuterRef
+from django.db.models import Sum, Q, Count, Exists, OuterRef, Max
 from django.http import FileResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -25,7 +25,7 @@ from orders.models import CRMVerifiedOrder, CRMVerifiedOrderItem, SSOrder
 from products.models import Product
 from products.utils import write_to_sheet
 from .models import DispatchInboxOrder, FGTransaction, IMSSamplingProduct, IMSSamplingResult, ReceivedFromOption
-from .models import BalanceRefreshJob
+from .models import BalanceRefreshJob, FGIMSDeleteJob
 from .balance_refresh import (
     start_balance_refresh_job, retry_balance_refresh_job,
     run_balance_refresh_inline,
@@ -280,7 +280,7 @@ class PendingTimelineView(APIView):
     permission_classes = [CanDispatch]
 
     def get(self, request):
-        cutoff = timezone.localdate() - timedelta(days=44)
+        cutoff = timezone.localdate() - timedelta(days=6)
         dispatches = FGTransaction.objects.filter(
             kind=FGTransaction.Kind.DISPATCH
         ).filter(
@@ -292,6 +292,7 @@ class PendingTimelineView(APIView):
         )
         qs = CRMVerifiedOrder.objects.filter(
             status="APPROVED", punched=True, verified_at__date__gte=cutoff,
+            verified_at__date__lte=timezone.localdate(),
         ).annotate(
             has_dispatch=Exists(dispatches),
             has_pending_items=Exists(pending_items),
@@ -505,6 +506,65 @@ class TransactionDetailView(APIView):
         obj.refresh_from_db()
         obj = FGTransaction.objects.select_related("product", "crm_order").get(pk=obj.pk)
         return Response(row_data(obj))
+
+
+class TransactionBulkDeleteView(APIView):
+    """Queue deletion of selected FG transactions or all FG transactions for ADMIN."""
+    permission_classes = [IsFGIMSUser]
+
+    def post(self, request):
+        delete_all = request.data.get("all") is True
+        if delete_all:
+            if not is_admin(request.user):
+                return Response({"detail": "Only ADMIN can delete all FG data."}, status=403)
+            total = FGTransaction.objects.count()
+            max_pk = FGTransaction.objects.aggregate(v=Max("pk"))["v"] or 0
+            job = FGIMSDeleteJob.objects.create(
+                delete_all=True, total_rows=total, max_pk=max_pk, created_by=request.user
+            )
+        else:
+            raw_ids = request.data.get("ids") or []
+            if not isinstance(raw_ids, list) or not raw_ids:
+                return Response({"detail": "Select at least one transaction to delete."}, status=400)
+            if len(raw_ids) > 50000:
+                return Response({"detail": "Please select no more than 50,000 entries in one delete job."}, status=400)
+            try:
+                ids = list(dict.fromkeys(int(value) for value in raw_ids))
+            except (TypeError, ValueError):
+                return Response({"detail": "Invalid transaction IDs."}, status=400)
+            objects = list(FGTransaction.objects.select_related("crm_order").filter(pk__in=ids).only(
+                "id", "kind", "crm_order_id", "crm_order__crm_user_id", "created_by_id"
+            ))
+            if len(objects) != len(ids):
+                return Response({"detail": "One or more selected transactions were not found."}, status=404)
+            if any(not can_edit_transaction(request.user, obj) for obj in objects):
+                return Response({"detail": "You do not have permission to delete one or more selected entries."}, status=403)
+            job = FGIMSDeleteJob.objects.create(
+                delete_all=False, transaction_ids=ids, total_rows=len(ids), created_by=request.user
+            )
+
+        return Response({"job": delete_job_payload(job)}, status=202)
+
+
+class TransactionBulkDeleteJobStatusView(APIView):
+    permission_classes = [IsFGIMSUser]
+
+    def get(self, request, job_id):
+        job = get_object_or_404(FGIMSDeleteJob, pk=job_id)
+        if not is_admin(request.user) and job.created_by_id != request.user.pk:
+            return Response({"detail": "You cannot view this delete job."}, status=403)
+        return Response({"job": delete_job_payload(job)})
+
+
+def delete_job_payload(job):
+    return {
+        "id": job.pk, "status": job.status, "delete_all": job.delete_all,
+        "total_rows": job.total_rows, "processed_rows": job.processed_rows,
+        "deleted_rows": job.deleted_rows, "progress_percent": job.progress_percent,
+        "error_message": job.error_message,
+        "detail": f"Deleted {job.deleted_rows:,} FG transaction(s)." if job.status == FGIMSDeleteJob.Status.COMPLETED else "",
+        "created_at": job.created_at, "started_at": job.started_at, "finished_at": job.finished_at,
+    }
 
 
 class ReceivedFromView(APIView):
