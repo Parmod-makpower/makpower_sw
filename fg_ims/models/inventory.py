@@ -179,3 +179,41 @@ class BalanceRefreshJob(models.Model):
 
     def __str__(self):
         return f"Balance refresh #{self.pk} ({self.status})"
+
+
+class LegacyImportJob(models.Model):
+    """Queued, database-tracked progress for large Main FG Excel imports."""
+
+    class Status(models.TextChoices):
+        PENDING = "PENDING", "Pending"
+        RUNNING = "RUNNING", "Running"
+        COMPLETED = "COMPLETED", "Completed"
+        FAILED = "FAILED", "Failed"
+
+    file = models.FileField(upload_to="fg_ims/imports/%Y/%m/")
+    original_filename = models.CharField(max_length=255, blank=True, default="")
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.PENDING, db_index=True)
+    phase = models.CharField(max_length=30, blank=True, default="UPLOAD")
+    progress_percent = models.PositiveSmallIntegerField(default=0)
+    processed_rows = models.PositiveBigIntegerField(default=0)
+    total_rows = models.PositiveBigIntegerField(default=0)
+    touched_items = models.PositiveBigIntegerField(default=0)
+    stats = models.JSONField(default=dict, blank=True)
+    error_message = models.TextField(blank=True, default="")
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="fg_ims_legacy_import_jobs",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+    heartbeat_at = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "fg_ims_legacy_import_job"
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["status", "created_at"], name="fgims_impjob_status_created")]
+
+    def __str__(self):
+        return f"FG IMS import #{self.pk} ({self.status})"

@@ -1,20 +1,21 @@
 from django.urls import path
 from .views import (
     PendingOrdersView, PendingTimelineView, DispatchCreateView, DispatchListView,
-    TransactionListCreateView, TransactionDetailView, TransactionBulkDeleteView,
+    TransactionListCreateView, TransactionDetailView,
     ReceivedFromView, SamplingProductListCreateView, SamplingRecalculateView,
     SamplingReportView, LegacyDispatchImportView, DashboardView, TransactionExportView, TransactionImportTemplateView,
     BalanceRefreshView, BalanceRefreshRetryView,
 )
+from .legacy_import_jobs import LegacyDispatchImportQueueView, LegacyDispatchImportJobStatusView
 
 urlpatterns = [
     path("orders/pending-dispatch/", PendingOrdersView.as_view(), name="fgims-pending-orders"),
     path("orders/timeline/", PendingTimelineView.as_view(), name="fgims-pending-timeline"),
     path("dispatches/", DispatchListView.as_view(), name="fgims-dispatch-list"),
     path("dispatches/create/", DispatchCreateView.as_view(), name="fgims-dispatch-create"),
-    path("dispatches/legacy-import/", LegacyDispatchImportView.as_view(), name="fgims-legacy-import"),
+    path("dispatches/legacy-import/", LegacyDispatchImportQueueView.as_view(), name="fgims-legacy-import"),
+    path("dispatches/legacy-import/<int:job_id>/", LegacyDispatchImportJobStatusView.as_view(), name="fgims-legacy-import-status"),
     path("transactions/<int:pk>/", TransactionDetailView.as_view(), name="fgims-transaction-detail"),
-    path("transactions/bulk-delete/", TransactionBulkDeleteView.as_view(), name="fgims-transaction-bulk-delete"),
     path("inout/", TransactionListCreateView.as_view(), name="fgims-inout"),
     path("received-from/", ReceivedFromView.as_view(), name="fgims-received-from"),
     path("sampling/products/", SamplingProductListCreateView.as_view(), name="fgims-sampling-products"),

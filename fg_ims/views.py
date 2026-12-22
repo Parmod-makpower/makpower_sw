@@ -280,8 +280,7 @@ class PendingTimelineView(APIView):
     permission_classes = [CanDispatch]
 
     def get(self, request):
-        cutoff = timezone.localdate() - timedelta(days=6)
-        today = timezone.localdate()
+        cutoff = timezone.localdate() - timedelta(days=44)
         dispatches = FGTransaction.objects.filter(
             kind=FGTransaction.Kind.DISPATCH
         ).filter(
@@ -292,7 +291,7 @@ class PendingTimelineView(APIView):
             crm_order_id=OuterRef("pk"), is_rejected=False, balance__gt=0
         )
         qs = CRMVerifiedOrder.objects.filter(
-            status="APPROVED", punched=True, verified_at__date__gte=cutoff, verified_at__date__lte=today,
+            status="APPROVED", punched=True, verified_at__date__gte=cutoff,
         ).annotate(
             has_dispatch=Exists(dispatches),
             has_pending_items=Exists(pending_items),
@@ -506,46 +505,6 @@ class TransactionDetailView(APIView):
         obj.refresh_from_db()
         obj = FGTransaction.objects.select_related("product", "crm_order").get(pk=obj.pk)
         return Response(row_data(obj))
-
-
-class TransactionBulkDeleteView(APIView):
-    """Delete selected FG transactions, or all FG transactions for ADMIN."""
-    permission_classes = [IsFGIMSUser]
-
-    @transaction.atomic
-    def post(self, request):
-        delete_all = bool(request.data.get("all"))
-        raw_ids = request.data.get("ids") or []
-
-        if delete_all and not is_admin(request.user):
-            return Response({"detail": "Only ADMIN can delete all FG data."}, status=403)
-        if not delete_all and (not isinstance(raw_ids, list) or not raw_ids):
-            return Response({"detail": "Select at least one transaction to delete."}, status=400)
-
-        qs = FGTransaction.objects.all()
-        if not delete_all:
-            try:
-                ids = list({int(value) for value in raw_ids})
-            except (TypeError, ValueError):
-                return Response({"detail": "Invalid transaction IDs."}, status=400)
-            qs = qs.filter(pk__in=ids)
-
-        if delete_all:
-            touched_item_ids = set(qs.exclude(crm_order_item_id__isnull=True).values_list("crm_order_item_id", flat=True))
-            deleted_count = qs.count()
-        else:
-            objects = list(qs.only("id", "kind", "crm_order_item_id", "crm_order_id", "created_by_id"))
-            if len(objects) != len(ids):
-                return Response({"detail": "One or more selected transactions were not found."}, status=404)
-            if any(not can_edit_transaction(request.user, obj) for obj in objects):
-                return Response({"detail": "You do not have permission to delete one or more selected entries."}, status=403)
-            touched_item_ids = {obj.crm_order_item_id for obj in objects if obj.crm_order_item_id}
-            deleted_count = len(objects)
-        qs.delete()
-        if touched_item_ids:
-            refresh_inbox_orders_for_items(touched_item_ids, rebuild_balances=True)
-
-        return Response({"deleted": deleted_count, "detail": f"Deleted {deleted_count} FG transaction(s)."})
 
 
 class ReceivedFromView(APIView):
