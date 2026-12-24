@@ -4449,6 +4449,55 @@ class FinalOrderDetailsView(RetrieveAPIView):
 
         return get_object_or_404(qs, id=order_id)  # ✅ ID search
 
+
+
+class FinalOrderStatusUpdateView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def patch(self, request, order_id):
+        new_status = str(request.data.get("status", "")).strip().upper()
+
+        allowed_statuses = {
+            "APPROVED",
+            "REJECTED",
+            "HOLD",
+        }
+
+        if new_status not in allowed_statuses:
+            return Response(
+                {
+                    "error": "Invalid status. Allowed: APPROVED, REJECTED, HOLD."
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        user = request.user
+
+        queryset = CRMVerifiedOrder.objects.all()
+
+        # Same access rule as FinalOrderDetailsView
+        if not user.is_staff and not user.is_superuser:
+            queryset = queryset.filter(crm_user=user)
+
+        order = get_object_or_404(queryset, id=order_id)
+
+        if order.status == new_status:
+            return Response({
+                "success": True,
+                "message": "Order already has this status.",
+                "status": order.status,
+            })
+
+        order.status = new_status
+        order.save(update_fields=["status"])
+
+        return Response({
+            "success": True,
+            "message": f"Order status updated to {new_status.title()}.",
+            "status": order.status,
+        }, status=status.HTTP_200_OK)
+
+
 class AddItemToCRMVerifiedOrderView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -4920,29 +4969,69 @@ class UpdateOrderStatusView(APIView):
         })
 
 
+# class CRMVerifiedItemUpdateView(APIView):
+#     permission_classes = [IsAuthenticated]
+
+#     def post(self, request, pk):
+#         """
+#         Update quantity or price of a verified order item
+#         """
+#         try:
+#             item = CRMVerifiedOrderItem.objects.get(pk=pk)
+#         except CRMVerifiedOrderItem.DoesNotExist:
+#             return Response({"error": "Item not found"}, status=status.HTTP_404_NOT_FOUND)
+
+#         quantity = request.data.get("quantity")
+#         price = request.data.get("price")
+
+#         if quantity is not None:
+#             item.quantity = quantity
+#         if price is not None:
+#             item.price = price
+
+#         item.save()
+#         return Response({"message": "Item updated successfully"})
+
+
 class CRMVerifiedItemUpdateView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, pk):
-        """
-        Update quantity or price of a verified order item
-        """
         try:
             item = CRMVerifiedOrderItem.objects.get(pk=pk)
         except CRMVerifiedOrderItem.DoesNotExist:
-            return Response({"error": "Item not found"}, status=status.HTTP_404_NOT_FOUND)
+            return Response(
+                {"error": "Item not found"},
+                status=status.HTTP_404_NOT_FOUND
+            )
 
         quantity = request.data.get("quantity")
         price = request.data.get("price")
 
         if quantity is not None:
             item.quantity = quantity
+
         if price is not None:
             item.price = price
 
-        item.save()
-        return Response({"message": "Item updated successfully"})
+        if "is_rejected" in request.data:
+            value = request.data.get("is_rejected")
 
+            if not isinstance(value, bool):
+                return Response(
+                    {"error": "is_rejected must be true or false"},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            item.is_rejected = value
+
+        item.save()
+
+        return Response({
+            "message": "Item updated successfully",
+            "is_rejected": item.is_rejected,
+        })
+    
 
 class CRMVerifiedItemDeleteView(APIView):
     permission_classes = [IsAuthenticated]

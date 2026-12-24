@@ -132,7 +132,7 @@ class CRMVerifiedOrderItemLiteSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = CRMVerifiedOrderItem
-        fields = ['id', 'product', 'product_name', 'quantity','balance','ss_virtual_stock']  # 👈 is_rejected हटाया
+        fields = ['id', 'product', 'product_name', 'quantity','balance','ss_virtual_stock', 'is_rejected']  # 👈 is_rejected हटाया
 
 
 
@@ -146,7 +146,7 @@ class VerifiedOrderHistorysSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = CRMVerifiedOrder
-        fields = ['id', 'order_id', 'ss_party_name', 'punched', 'crm_name', 'ss_order_created_at', 'verified_at',]
+        fields = ['id', 'order_id', 'ss_party_name', 'punched', 'status','crm_name', 'ss_order_created_at', 'verified_at',]
 
 class VerifiedOrderDetailsSerializer(serializers.ModelSerializer):
     order_id = serializers.CharField(source='original_order.order_id', read_only=True)
@@ -172,7 +172,7 @@ class VerifiedOrderDetailsSerializer(serializers.ModelSerializer):
             return CRMVerifiedOrderItemLiteSerializer(obj.approved_items_prefetched, many=True).data
         # fallback
         return CRMVerifiedOrderItemLiteSerializer(
-            obj.items.filter(is_rejected=False).select_related("product"),
+            obj.items.select_related("product").all(),
             many=True
         ).data
 

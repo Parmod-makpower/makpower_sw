@@ -203,74 +203,98 @@ class Pagination(PageNumberPagination):
     max_page_size = 200
 
 
+
+
 class PendingOrdersView(APIView):
     permission_classes = [CanDispatch]
 
     def get(self, request):
-        from_date = timezone.localdate() - timedelta(days=44)
-        candidates = CRMVerifiedOrder.objects.filter(
-            status="APPROVED", punched=True, verified_at__date__gte=from_date
+        inbox_qs = DispatchInboxOrder.objects.select_related(
+            "crm_order__crm_user",
+            "crm_order__original_order__ss_user",
+        ).order_by(
+            "-crm_order__verified_at",
+            "-crm_order_id",
         )
-        if not is_admin(request.user) and request.user.role == "CRM":
-            candidates = candidates.filter(crm_user=request.user)
-        # Balance is the source of truth. Do not require a marker row to load an
-        # order; a stale/missing inbox marker must never hide an otherwise pending order.
-        qs = candidates.filter(
-            items__is_rejected=False, items__balance__gt=0
-        ).distinct().select_related(
-            "crm_user", "original_order__ss_user"
-        ).order_by("-verified_at", "-id")
+
         mode = (request.query_params.get("mode") or "ids").lower()
-        term = (request.query_params.get("search") or "").strip()
-        if term:
-            qs = qs.filter(
-                Q(original_order__order_id__icontains=term) |
-                Q(original_order__ss_user__party_name__icontains=term) |
-                Q(original_order__ss_user__name__icontains=term) |
-                Q(crm_user__name__icontains=term) |
-                Q(pk__icontains=term)
-            )
+
+        # STEP 1: Send all Inbox order numbers to frontend.
         if mode == "ids":
-            orders = list(qs[:500])
-            results = [{
-                "crm_order_id": o.pk, "order_id": order_number(o),
-                "order_number": order_number(o), "party_name": party_for_order(o),
-                "verified_at": o.verified_at, "order_date": o.original_order.created_at,
-                "crm_name": o.crm_user.name or o.crm_user.user_id,
-            } for o in orders]
-            return Response({"count": len(results), "results": results})
+            results = []
+
+            for inbox in inbox_qs.iterator(chunk_size=1000):
+                order = inbox.crm_order
+
+                results.append({
+                    "crm_order_id": order.pk,
+                    "order_id": order_number(order),
+                    "order_number": order_number(order),
+                    "party_name": party_for_order(order),
+                    "verified_at": order.verified_at,
+                    "order_date": order.original_order.created_at,
+                    "crm_name": order.crm_user.name or order.crm_user.user_id,
+                })
+
+            return Response({
+                "count": len(results),
+                "results": results,
+            })
+
+        # STEP 2: Load selected order from Inbox.
         order_id = request.query_params.get("order_id")
+
         if not order_id:
-            return Response({"detail": "order_id is required to load an order."}, status=400)
-        order = get_object_or_404(qs, pk=order_id)
-        items = list(
-            order.items.select_related("product")
-            .filter(is_rejected=False, balance__gt=0)
-            .only(
-                CRMVerifiedOrderItem._meta.pk.name,
-                "quantity", "balance", "product_id", "product__product_name"
+            return Response(
+                {"detail": "order_id is required to load an order."},
+                status=400,
             )
+
+        inbox = get_object_or_404(
+            inbox_qs,
+            crm_order_id=order_id,
         )
+
+        order = inbox.crm_order
+
+        # Load only remaining pending products.
+        items = order.items.select_related("product").filter(
+            is_rejected=False,
+            balance__gt=0,
+        ).only(
+            CRMVerifiedOrderItem._meta.pk.name,
+            "quantity",
+            "balance",
+            "product_id",
+            "product__product_name",
+        )
+
         result_items = []
+
         for item in items:
             balance = int(item.balance or 0)
-            dispatched = int(item.quantity or 0) - balance
-            if balance > 0:
-                result_items.append({
-                    "crm_order_item_id": item.pk, "product_id": item.product_id,
-                    "product_name": item.product.product_name,
-                    "order_quantity": int(item.quantity or 0), "dispatched_quantity": dispatched,
-                    "pending_quantity": balance, "balance": balance,
-                })
-        if not result_items:
-            return Response({"detail": "This order is fully dispatched."}, status=404)
+
+            result_items.append({
+                "crm_order_item_id": item.pk,
+                "product_id": item.product_id,
+                "product_name": item.product.product_name,
+                "order_quantity": int(item.quantity or 0),
+                "dispatched_quantity": int(item.quantity or 0) - balance,
+                "pending_quantity": balance,
+                "balance": balance,
+            })
+
         return Response({
-            "crm_order_id": order.pk, "order_id": order_number(order),
-            "order_number": order_number(order), "party_name": party_for_order(order),
-            "verified_at": order.verified_at, "order_date": order.original_order.created_at,
+            "crm_order_id": order.pk,
+            "order_id": order_number(order),
+            "order_number": order_number(order),
+            "party_name": party_for_order(order),
+            "verified_at": order.verified_at,
+            "order_date": order.original_order.created_at,
             "crm_name": order.crm_user.name or order.crm_user.user_id,
             "ss_name": order.original_order.ss_user.name or "",
-            "remarks": order.remarks or "", "location_options": ["Delhi", "Mumbai"],
+            "remarks": order.remarks or "",
+            "location_options": ["Delhi", "Mumbai"],
             "items": result_items,
         })
 
@@ -568,16 +592,53 @@ def delete_job_payload(job):
 
 
 class ReceivedFromView(APIView):
+    """Shared backend list for IN/OUT Received From and location options."""
     permission_classes = [IsFGIMSUser]
+
     def get(self, request):
-        return Response(list(ReceivedFromOption.objects.filter(is_active=True).values("id", "name")))
+        options = ReceivedFromOption.objects.filter(
+            is_active=True
+        ).order_by("name")
+
+        return Response(list(options.values("id", "name")))
 
     def post(self, request):
         name = str(request.data.get("name") or "").strip()
+
         if not name:
-            return Response({"detail": "Name is required."}, status=400)
-        obj, _ = ReceivedFromOption.objects.get_or_create(name=name, defaults={"created_by": request.user})
-        return Response({"id": obj.id, "name": obj.name}, status=201)
+            return Response(
+                {"detail": "Location / Received From name is required."},
+                status=400
+            )
+
+        if len(name) > 180:
+            return Response(
+                {"detail": "Name cannot exceed 180 characters."},
+                status=400
+            )
+
+        # Prevent duplicate names, ignoring uppercase/lowercase.
+        obj = ReceivedFromOption.objects.filter(
+            name__iexact=name
+        ).first()
+
+        created = False
+
+        if obj:
+            if not obj.is_active:
+                obj.is_active = True
+                obj.save(update_fields=["is_active"])
+        else:
+            obj = ReceivedFromOption.objects.create(
+                name=name,
+                created_by=request.user
+            )
+            created = True
+
+        return Response(
+            {"id": obj.id, "name": obj.name},
+            status=201 if created else 200
+        )
 
 
 class SamplingProductListCreateView(APIView):

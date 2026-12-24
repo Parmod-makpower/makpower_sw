@@ -1,6 +1,6 @@
 
 from django.urls import path
-from .views import SSOrderCreateView, CRMOrderListView, CRMOrderVerifyView,FinalOrderHistoryView, UpdateOrderStatusView, punch_order_to_sheet, CRMOrderBulkDeleteView, AddItemToCRMVerifiedOrderView, CRMVerifiedItemUpdateView, CRMVerifiedItemDeleteView, hold_order, reject_order, CombinedOrderTrackView, list_orders_by_role, SimpleSSOrderCreateView, FinalOrderDetailsView, download_orders_report, hr_orders, hr_update_order_notes, DispatchExcelUploadView, OrderRecordsListView,  OrderRecordDetailView, DispatchRecordDeleteAllView, DispatchRecordListView, DispatchRecordBulkDeleteView
+from .views import SSOrderCreateView, CRMOrderListView, CRMOrderVerifyView,FinalOrderHistoryView, UpdateOrderStatusView, punch_order_to_sheet, CRMOrderBulkDeleteView, AddItemToCRMVerifiedOrderView, CRMVerifiedItemUpdateView, CRMVerifiedItemDeleteView, hold_order, reject_order, CombinedOrderTrackView, list_orders_by_role, SimpleSSOrderCreateView, FinalOrderDetailsView, download_orders_report, hr_orders, hr_update_order_notes, DispatchExcelUploadView, OrderRecordsListView,  OrderRecordDetailView, DispatchRecordDeleteAllView, DispatchRecordListView, DispatchRecordBulkDeleteView, FinalOrderStatusUpdateView
 
 
 urlpatterns = [
@@ -13,6 +13,8 @@ urlpatterns = [
     # history------------
     path("crm/orders-history/", FinalOrderHistoryView.as_view(), name="crm-verified-list"),
     path("final/order-details/<str:order_id>/", FinalOrderDetailsView.as_view()),
+    path("final/order-status/<int:order_id>/", FinalOrderStatusUpdateView.as_view(), name="final-order-status-update",),
+
 
     path("crm/verified/<int:pk>/status/", UpdateOrderStatusView.as_view(), name="crm-verified-status"),
     path("crm/verified/<int:pk>/add-item/", AddItemToCRMVerifiedOrderView.as_view(), name="add-item-crm-verified"),
