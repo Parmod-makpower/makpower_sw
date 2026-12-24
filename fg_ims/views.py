@@ -32,6 +32,10 @@ from .balance_refresh import (
 )
 from .permissions import IsFGIMSUser, IsFGIMSAdmin, CanDispatch, CanViewSamplingReport, is_admin
 from .utils import crm_code, order_number
+from .location_access import (
+    dispatch_locations_for, assigned_dispatch_location, user_id_of,
+    DISPATCH_CRM_USER_IDS, can_create_out,
+)
 
 BATCH_SIZE = 800
 logger = logging.getLogger(__name__)
@@ -188,7 +192,7 @@ def append_transactions_to_sheet(objects):
     try:
         sheet_append([[
             x.transaction_date.isoformat(), x.product.product_name,
-            int(x.signed_quantity), x.external_id, x.party_name
+            int(x.signed_quantity), x.external_id, x.party_name, x.location
         ] for x in objects])
         FGTransaction.objects.filter(pk__in=ids).update(
             sheet_synced_at=timezone.now(), sheet_sync_error=""
@@ -216,6 +220,11 @@ class PendingOrdersView(APIView):
             "-crm_order__verified_at",
             "-crm_order_id",
         )
+        allowed_locations = dispatch_locations_for(request.user)
+        if not allowed_locations:
+            return Response({"detail": "No Dispatch location is assigned to this user."}, status=403)
+        if len(allowed_locations) == 1:
+            inbox_qs = inbox_qs.filter(crm_order__dispatch_location__iexact=allowed_locations[0])
 
         mode = (request.query_params.get("mode") or "ids").lower()
 
@@ -256,6 +265,9 @@ class PendingOrdersView(APIView):
         )
 
         order = inbox.crm_order
+        order_location = str(getattr(order, "dispatch_location", "") or "").strip()
+        if len(allowed_locations) == 1 and order_location.casefold() != allowed_locations[0].casefold():
+            return Response({"detail": "This order is not assigned to your Dispatch location."}, status=403)
 
         # Load only remaining pending products.
         items = order.items.select_related("product").filter(
@@ -294,62 +306,10 @@ class PendingOrdersView(APIView):
             "crm_name": order.crm_user.name or order.crm_user.user_id,
             "ss_name": order.original_order.ss_user.name or "",
             "remarks": order.remarks or "",
-            "location_options": ["Delhi", "Mumbai"],
+            "location_options": allowed_locations,
+            "assigned_location": assigned_dispatch_location(request.user),
             "items": result_items,
         })
-
-
-class PendingTimelineView(APIView):
-    """Orders with a positive balance and no dispatch transaction yet."""
-    permission_classes = [CanDispatch]
-
-    def get(self, request):
-        cutoff = timezone.localdate() - timedelta(days=6)
-        dispatches = FGTransaction.objects.filter(
-            kind=FGTransaction.Kind.DISPATCH
-        ).filter(
-            Q(crm_order_id=OuterRef("pk"))
-            | Q(crm_order_item__crm_order_id=OuterRef("pk"))
-        )
-        pending_items = CRMVerifiedOrderItem.objects.filter(
-            crm_order_id=OuterRef("pk"), is_rejected=False, balance__gt=0
-        )
-        qs = CRMVerifiedOrder.objects.filter(
-            status="APPROVED", punched=True, verified_at__date__gte=cutoff,
-            verified_at__date__lte=timezone.localdate(),
-        ).annotate(
-            has_dispatch=Exists(dispatches),
-            has_pending_items=Exists(pending_items),
-            item_count=Count("items", filter=Q(items__is_rejected=False), distinct=True),
-            order_quantity=Sum("items__quantity", filter=Q(items__is_rejected=False)),
-        ).filter(
-            has_dispatch=False, has_pending_items=True
-        ).select_related(
-            "crm_user", "original_order__ss_user"
-        ).order_by("-verified_at", "-pk").distinct()
-
-        if not is_admin(request.user) and request.user.role == "CRM":
-            qs = qs.filter(crm_user=request.user)
-
-        page = Pagination()
-        rows = page.paginate_queryset(qs, request)
-        results = []
-        for order in rows:
-            results.append({
-                "id": order.pk,
-                "inbox_id": order.pk,
-                "order_number": order_number(order),
-                "party_name": party_for_order(order),
-                "crm_name": order.crm_user.name or order.crm_user.user_id,
-                "ss_name": order.original_order.ss_user.name or "",
-                "source_order_id": order.original_order.order_id,
-                "punched_at": order.verified_at,
-                "verified_at": order.verified_at,
-                "item_count": int(order.item_count or 0),
-                "order_quantity": int(order.order_quantity or 0),
-                "remarks": order.remarks or "",
-            })
-        return page.get_paginated_response(results)
 
 
 class DispatchCreateView(APIView):
@@ -369,7 +329,15 @@ class DispatchCreateView(APIView):
             if len(submitted_ids) != len(set(submitted_ids)):
                 return Response({"detail": "Duplicate product lines are not allowed in one dispatch."}, status=400)
             dispatch_date = parse_date(str(request.data.get("dispatch_date") or "")) or timezone.localdate()
-            location = (request.data.get("location") or order.dispatch_location or "").strip()
+            allowed_locations = dispatch_locations_for(request.user)
+            if not allowed_locations:
+                return Response({"detail": "No Dispatch location is assigned to this user."}, status=403)
+            location = (request.data.get("location") or assigned_dispatch_location(request.user) or "").strip()
+            if location not in allowed_locations:
+                return Response({"detail": "You cannot dispatch to this location."}, status=403)
+            order_location = str(getattr(order, "dispatch_location", "") or "").strip()
+            if len(allowed_locations) == 1 and order_location.casefold() != allowed_locations[0].casefold():
+                return Response({"detail": "This order is not assigned to your Dispatch location."}, status=403)
             now = timezone.now()
             to_create, item_ids = [], []
             for line in lines:
@@ -418,7 +386,11 @@ class DispatchListView(APIView):
 
     def get(self, request):
         qs = FGTransaction.objects.select_related("product")
-        if not is_admin(request.user) and request.user.role == "CRM":
+        crm_dispatch_manager = (
+            str(getattr(request.user, "role", "")).upper() == "CRM"
+            and user_id_of(request.user) in DISPATCH_CRM_USER_IDS
+        )
+        if not is_admin(request.user) and not crm_dispatch_manager and request.user.role == "CRM":
             qs = qs.filter(
                 Q(kind__in=[FGTransaction.Kind.IN, FGTransaction.Kind.OUT])
                 | Q(kind=FGTransaction.Kind.DISPATCH, crm_order__crm_user=request.user)
@@ -453,6 +425,8 @@ class TransactionListCreateView(APIView):
         kind = str(request.data.get("direction") or request.data.get("kind") or "").upper()
         if kind not in ("IN", "OUT"):
             return Response({"detail": "Direction must be IN or OUT."}, status=400)
+        if kind == "OUT" and not can_create_out(request.user):
+            return Response({"detail": "This user is permitted to create IN entries only."}, status=403)
         party = str(request.data.get("received_from") or request.data.get("party_name") or "").strip()
         lines = request.data.get("items") or [request.data]
         if not party or not isinstance(lines, list) or not lines:
@@ -487,8 +461,10 @@ def can_edit_transaction(user, obj):
     """Only ADMIN and CRM may edit; CRM can edit their own dispatches and own IN/OUT rows."""
     if is_admin(user):
         return True
-    if getattr(user, "role", None) != "CRM":
+    if str(getattr(user, "role", "")).upper() != "CRM":
         return False
+    if user_id_of(user) in DISPATCH_CRM_USER_IDS:
+        return True
     if obj.kind == FGTransaction.Kind.DISPATCH:
         return bool(obj.crm_order_id and obj.crm_order.crm_user_id == user.pk)
     return obj.created_by_id == user.pk

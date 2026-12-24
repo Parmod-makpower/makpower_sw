@@ -39,3 +39,11 @@
 9. Run `python manage.py test fg_ims`.
 
 Root URL include remains `path("api/fg-ims/", include("fg_ims.urls"))`.
+
+
+## Dispatch access configuration
+- User-to-location assignments are maintained in `location_access.py`.
+- `DIS0001` is assigned to Delhi and `DIS0002` to Mumbai in the supplied configuration.
+- `CRM0001` and `CRM0004`, plus ADMIN, can access both locations and manage Dispatch Register transactions.
+- `DIS0001` and `PUR0001` are restricted to IN movements; ADMIN and CRM retain IN/OUT.
+- Dispatch rows append the location in the next Google Sheet column after Party.

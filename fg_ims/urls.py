@@ -1,6 +1,6 @@
 from django.urls import path
 from .views import (
-    PendingOrdersView, PendingTimelineView, DispatchCreateView, DispatchListView,
+    PendingOrdersView, DispatchCreateView, DispatchListView,
     TransactionListCreateView, TransactionDetailView, TransactionBulkDeleteView, TransactionBulkDeleteJobStatusView,
     ReceivedFromView, SamplingProductListCreateView, SamplingRecalculateView,
     SamplingReportView, LegacyDispatchImportView, DashboardView, TransactionExportView, TransactionImportTemplateView,
@@ -10,7 +10,6 @@ from .legacy_import_jobs import LegacyDispatchImportQueueView, LegacyDispatchImp
 
 urlpatterns = [
     path("orders/pending-dispatch/", PendingOrdersView.as_view(), name="fgims-pending-orders"),
-    path("orders/timeline/", PendingTimelineView.as_view(), name="fgims-pending-timeline"),
     path("dispatches/", DispatchListView.as_view(), name="fgims-dispatch-list"),
     path("dispatches/create/", DispatchCreateView.as_view(), name="fgims-dispatch-create"),
     path("dispatches/legacy-import/", LegacyDispatchImportQueueView.as_view(), name="fgims-legacy-import"),

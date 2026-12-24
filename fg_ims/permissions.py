@@ -1,7 +1,8 @@
 from rest_framework.permissions import BasePermission, IsAuthenticated
+from .location_access import can_manage_dispatch
 
 ADMIN_ROLES = {"ADMIN"}
-DISPATCH_ROLES = {"DIS", "ADMIN"}
+DISPATCH_ROLES = {"DIS", "ADMIN", "CRM"}
 REPORT_ROLES = {"ADMIN", "CRM", "DIS", "AC", "PUR", "RW", "REJ"}
 
 
@@ -38,8 +39,7 @@ class CanDispatch(IsAuthenticated, BasePermission):
         return bool(
             super().has_permission(request, view)
             and (
-                is_admin(request.user)
-                or getattr(request.user, "role", None) in DISPATCH_ROLES
+                can_manage_dispatch(request.user)
             )
         )
 
