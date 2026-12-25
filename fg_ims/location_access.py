@@ -1,9 +1,3 @@
-"""FG IMS user access configuration.
-
-Add or change Dispatch user assignments here. User IDs not listed here do not
-receive Dispatch access. ADMIN and the two authorized CRM users can choose both
-locations.
-"""
 
 DISPATCH_USER_LOCATIONS = {
     "DIS0001": "Delhi",
@@ -11,8 +5,8 @@ DISPATCH_USER_LOCATIONS = {
 }
 
 DISPATCH_LOCATIONS = ("Delhi", "Mumbai")
-DISPATCH_CRM_USER_IDS = {"CRM0001", "CRM0004"}
-IN_ONLY_USER_IDS = {"DIS0001", "PUR0001"}
+DISPATCH_CRM_USER_IDS = {"CRM0007"}
+IN_ONLY_USER_IDS = {"DIS0001", "DIS0002", "PUR0001"}
 
 
 def user_id_of(user):
