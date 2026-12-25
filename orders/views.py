@@ -4256,6 +4256,7 @@ class CRMOrderVerifyView(APIView):
                     crm_user=crm_user,
                     status=data["status"],
                     dispatch_location=data.get("dispatch_location"),
+                    scheme_applicable=data.get("scheme_applicable", True),
                 )
 
                 # Original SS items map
@@ -4552,6 +4553,80 @@ class AddItemToCRMVerifiedOrderView(APIView):
             status=201
         )
     
+# @api_view(['POST'])
+# def punch_order_to_sheet(request):
+#     try:
+#         data = request.data
+
+#         order_id = data.get("order_id")
+#         ss_party_name = data.get("ss_party_name")
+#         crm_name = data.get("crm_name")
+#         ss_id = data.get("id")
+#         dispatch_location = data.get("dispatch_location", "")
+#         items = data.get("items", [])
+#         is_single_row = data.get("is_single_row", False)
+
+#         if not order_id or not items:
+#             return Response({"error": "Missing order_id or items"}, status=400)
+
+#         # 🔐 Bulk punch only → prevent double punch
+#         order_obj = None
+#         if not is_single_row:
+#             order_obj = CRMVerifiedOrder.objects.filter(
+#                 original_order__order_id=order_id,
+#                 punched=False
+#             ).first()
+
+#             if not order_obj:
+#                 return Response(
+#                     {"error": "Order already punched"},
+#                     status=400
+#                 )
+
+#         ist_timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+#         rows = [
+#             [
+#                 item.get("product_name", ""),
+#                 int(item.get("quantity", 0)),
+#                 ss_party_name,
+#                 ss_id,
+#                 crm_name,
+#                 item.get("id", ""),
+#                 ist_timestamp,
+#                 order_id,
+#                 dispatch_location,
+#             ]
+#             for item in items
+#         ]
+
+#         # ✅ Always write to sheet
+#         write_to_sheet(
+#             settings.SHEET_ID_NEW,
+#             "order_data_from_app",
+#             rows
+#         )
+
+#         # ✅ Mark punched ONLY for bulk punch
+#         if not is_single_row and order_obj:
+#             order_obj.punched = True
+#             order_obj.dispatch_location = dispatch_location
+#             order_obj.save(update_fields=["punched", "dispatch_location"])
+
+#         return Response({
+#             "success": True,
+#             "message": f"{len(rows)} rows punched successfully",
+#             "single_row": is_single_row
+#         })
+
+#     except Exception as e:
+#         logger.error("🚨 Error in punch_order_to_sheet", exc_info=True)
+#         return Response(
+#             {"success": False, "error": str(e)},
+#             status=500
+#         )
+
+
 @api_view(['POST'])
 def punch_order_to_sheet(request):
     try:
@@ -4566,21 +4641,40 @@ def punch_order_to_sheet(request):
         is_single_row = data.get("is_single_row", False)
 
         if not order_id or not items:
-            return Response({"error": "Missing order_id or items"}, status=400)
+            return Response(
+                {"error": "Missing order_id or items"},
+                status=400
+            )
 
-        # 🔐 Bulk punch only → prevent double punch
-        order_obj = None
-        if not is_single_row:
+        # 🔐 Get verified order and prevent double punch for bulk
+        if is_single_row:
+            order_obj = CRMVerifiedOrder.objects.filter(
+                original_order__order_id=order_id
+            ).order_by("-id").first()
+        else:
             order_obj = CRMVerifiedOrder.objects.filter(
                 original_order__order_id=order_id,
                 punched=False
             ).first()
 
-            if not order_obj:
+        if not order_obj:
+            if is_single_row:
                 return Response(
-                    {"error": "Order already punched"},
-                    status=400
+                    {"error": "Verified order not found"},
+                    status=404
                 )
+
+            return Response(
+                {"error": "Order already punched"},
+                status=400
+            )
+
+        # ✅ Get scheme status from saved verified order
+        scheme_status = (
+            "Applicable"
+            if order_obj.scheme_applicable
+            else "Not Applicable"
+        )
 
         ist_timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -4593,13 +4687,13 @@ def punch_order_to_sheet(request):
                 crm_name,
                 item.get("id", ""),
                 ist_timestamp,
-                order_id,
+                scheme_status,
                 dispatch_location,
             ]
             for item in items
         ]
 
-        # ✅ Always write to sheet
+        # ✅ Always write to Google Sheet
         write_to_sheet(
             settings.SHEET_ID_NEW,
             "order_data_from_app",
@@ -4607,24 +4701,33 @@ def punch_order_to_sheet(request):
         )
 
         # ✅ Mark punched ONLY for bulk punch
-        if not is_single_row and order_obj:
+        if not is_single_row:
             order_obj.punched = True
             order_obj.dispatch_location = dispatch_location
-            order_obj.save(update_fields=["punched", "dispatch_location"])
+            order_obj.save(
+                update_fields=["punched", "dispatch_location"]
+            )
 
         return Response({
             "success": True,
             "message": f"{len(rows)} rows punched successfully",
-            "single_row": is_single_row
+            "single_row": is_single_row,
+            "scheme_status": scheme_status
         })
 
     except Exception as e:
-        logger.error("🚨 Error in punch_order_to_sheet", exc_info=True)
-        return Response(
-            {"success": False, "error": str(e)},
-            status=500
+        logger.error(
+            "🚨 Error in punch_order_to_sheet",
+            exc_info=True
         )
 
+        return Response(
+            {
+                "success": False,
+                "error": str(e)
+            },
+            status=500
+        )
 
 
 # Others Views ---------------------

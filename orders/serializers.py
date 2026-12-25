@@ -123,7 +123,7 @@ class CRMVerifiedOrderSerializer(serializers.ModelSerializer):
         model = CRMVerifiedOrder
         fields = [
             'id', 'order_id', 'original_order', 'crm_user', 'crm_name',
-            'verified_at', 'status',  'items'
+            'verified_at', 'status', 'scheme_applicable', 'items'
         ]
 
 # ⚡️ Lightweight list serializer for history page (fast)

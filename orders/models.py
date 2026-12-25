@@ -49,6 +49,7 @@ class CRMVerifiedOrder(models.Model):
 
     remarks = models.TextField(blank=True, default='')
     punched = models.BooleanField(default=False, db_index=True)
+    scheme_applicable = models.BooleanField(default=True)
     dispatch_location = models.CharField(max_length=50, default="Delhi", db_index=True)  # 🆕 Added
 
     class Meta:

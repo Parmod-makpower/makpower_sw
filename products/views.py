@@ -712,14 +712,14 @@ def get_all_products_with_salenames(request):
     role = getattr(request.user, "role", None)
 
     # CRM can see ALL products, including discontinued products.
-    if role in ["CRM", "ADMIN"]:
+    if role in ["CRM", "ADMIN", "RW"]:
         products = Product.objects.all()
 
     # Other roles see only active products.
     else:
         products = Product.objects.filter(is_active=True)
 
-        if role in ["SS", "ASM", "RW"]:
+        if role in ["SS", "ASM"]:
             products = products.filter(show_to_ss=True)
         elif role == "DS":
             products = products.filter(show_to_ds=True)

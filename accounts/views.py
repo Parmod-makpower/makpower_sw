@@ -111,17 +111,3 @@ class SSUserViewSet(viewsets.ModelViewSet):
         return super().update(request, *args, **kwargs)
     
 
-
-
-class SSUserListView(ListAPIView):
-    serializer_class = SSUserSerializerDealer
-
-    def get_queryset(self):
-        return (
-            CustomUser.objects
-            .filter(role="SS", is_active=True)
-            .select_related("crm")
-            .order_by("name")
-        )
-    
-    

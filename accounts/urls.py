@@ -4,7 +4,6 @@ from rest_framework.routers import DefaultRouter
 from .views import (
     LoginView,
     SSUserViewSet,
-    SSUserListView,
     CustomTokenRefreshView,
     SessionCheckView,
 )
@@ -19,10 +18,8 @@ urlpatterns = [
 
     path('refresh/',CustomTokenRefreshView.as_view(), name='token_refresh'),
 
-    path('session-check/', SessionCheckView.as_view(), name='session-check'),
+    # path('session-check/', SessionCheckView.as_view(), name='session-check'),
 
     path('', include(router.urls)),
 
-
-    # path('users/ss/', SSUserListView.as_view(), name='ss-user-list' ),
 ]

@@ -29,19 +29,11 @@ router.register(r'schemes', SchemeViewSet)
 
 urlpatterns = [
 
-    # ---------------------------------------------------------
-    # Sale Names
-    # ---------------------------------------------------------
-
     path('sale-names/bulk-upload/',
         SaleNameBulkUploadView.as_view(),
         name='sale-name-bulk-upload'
     ),
 
-
-    # ---------------------------------------------------------
-    # Product Bulk Operations
-    # ---------------------------------------------------------
 
     path('products/bulk-template/',
         ProductBulkTemplateDownload.as_view(),
@@ -52,11 +44,6 @@ urlpatterns = [
         ProductBulkUpload.as_view(),
         name='product-bulk-upload'
     ),
-
-
-    # ---------------------------------------------------------
-    # Product Lists / Stock
-    # ---------------------------------------------------------
 
     path('products/inactive/',
         get_inactive_products,
